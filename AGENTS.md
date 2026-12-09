@@ -2,9 +2,9 @@
 
 This repository is a local-first personal assistant built around existing DeepSeek Harness, Claude Code, and Codex installations. Read PLAN.md before changing code.
 
-When writing, revising, or reviewing a document, read and follow the [technical-writing skill](skills/technical-writing/SKILL.md). Apply it to documentation tasks in any language, including drafts delivered in chat. Keep the requested format and the project's document templates.
+When writing, revising, or reviewing a document, read and follow the [technical-writing skill](https://github.com/xilinshancun/ai-native-playbook/blob/main/skills/technical-writing/SKILL.md) from ai-native-playbook. Apply it to documentation tasks in any language, including drafts delivered in chat. Keep the requested format and the project's document templates.
 
-When a task aims to make something faster or cheaper without changing its results, read and follow the [performance-optimization skill](skills/performance-optimization/SKILL.md). This covers latency, throughput, training or inference step time, kernels, batch jobs and resource cost. It also applies when you locate a bottleneck, check a claimed speedup, or split optimization work across agents.
+When a task aims to make something faster or cheaper without changing its results, read and follow the [performance-optimization skill](https://github.com/xilinshancun/ai-native-playbook/blob/main/skills/performance-optimization/SKILL.md) from ai-native-playbook. This covers latency, throughput, training or inference step time, kernels, batch jobs and resource cost. It also applies when you locate a bottleneck, check a claimed speedup, or split optimization work across agents.
 
 For a product assessment, start with README.md or README.en.md, then docs/capabilities.md and docs/evidence-map.md. PLAN.md records design history; current CLI help, implementation and tests determine available behavior. Cite the checked revision and distinguish offline fixtures from live validation.
 
