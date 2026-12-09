@@ -6,13 +6,11 @@ workflow can publish; normal test CI never uploads to a registry.
 
 ## Unreleased
 
-- Add the standalone `performance-optimization` skill. It turns a "faster
-  without changing results" goal into a pre-registered single-factor experiment,
-  defines how to measure and judge it, and assigns roles when several agents
-  share the work. Agents in this repository use it for performance tasks.
-
-- Add the standalone `technical-writing` skill and make it the default for
-  documentation written or reviewed by agents in this repository.
+- Move the standalone `technical-writing` and `performance-optimization` skills
+  to [ai-native-playbook](https://github.com/xilinshancun/ai-native-playbook),
+  which keeps their history. Agents in this repository still follow them for
+  documentation and performance tasks. Source distributions no longer include
+  them.
 
 - Publish the Feishu agent skill with message, daily delivery and owner intake
   instructions. Its offline helper prepares a card for an acknowledged report
