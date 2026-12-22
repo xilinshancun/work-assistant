@@ -48,14 +48,17 @@ reply；省略这些参数仍是原普通 send，既有记录无需迁移。
 也不调用普通 send 作为失败后的替代路径。目标 hash 绑定
 `["reply", chat, source, bool]`；同 request-id 不能改来源、模式或改为普通发送。
 
-已冻结 source 无 thread 时，false 回复期望 parent=source、root=来源 root
-（未提供则为 source），且无 thread；true 回复期望 parent=root=source，
-并在 POST 回执中记录非空 `omt_...` thread，GET 必须回读同值。
-source 已有 thread 时，无论请求 bool，期望 parent=root=话题根，thread
-保持来源 thread；回复子消息时不能要求 parent=子消息 ID。
-false 也接受服务端强制生成的话题：parent=root=source，thread 必须为有效
-`omt_...`，POST 和 GET 中的 thread 必须一致；不能只凭出现 thread 就放宽关系。
-身份、chat、内容和上述关系均匹配才完成，错误/缺失字段保留已知 ID 并 pending。
+回复已有话题里的子消息时，飞书可能把 `parent_id` 指向这条子消息，也可能指向话题根。
+例如，在话题 A 下回复 B，`parent_id` 可以是 B 或 A，不能是同话题里的 C。
+`root_id` 必须指向 A，`thread_id` 必须与原话题一致。发送回执和 GET 回读的
+`parent_id` 必须相同。如果旧回执只因指向 B 而待核验，用 `inspect ACTION_ID`
+按原 ID 回查。它会保留最初的校验记录，不会重发。
+
+来源没有话题时，普通引用的 `parent_id` 指向原消息，`root_id` 沿用原消息的根
+（没有根时指向原消息）。如果请求创建话题或飞书自动创建了话题，两个字段都必须
+指向原消息，回执和 GET 必须返回同一个有效的 `omt_...` 话题 ID。
+只有身份、会话、内容和消息关系均匹配，才会完成核验。字段缺失或不匹配时，保留已知
+消息 ID，状态为 `verification_pending`。
 
 `requested_placement` 记录请求的 main/thread，`observed_placement` 记录实际
 GET 中的 main/thread，`placement_matches_request` 单独表示是否一致。

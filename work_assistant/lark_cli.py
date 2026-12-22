@@ -60,6 +60,10 @@ def isolated_environment(settings):
     return env
 
 
+class ValidationError(APIError):
+    """A rejected CLI argument or invalid resource receipt cannot be retried."""
+
+
 class LarkCLI(Feishu):
     def __init__(self, settings, process=None):
         settings = dict(settings)
@@ -71,15 +75,21 @@ class LarkCLI(Feishu):
             self.argv += ["--profile", settings["cli_profile"]]
         self.environment = isolated_environment(settings)
         self.authenticated = False
+        self.read_deadline = None
 
     def app_id(self):
         return self.settings["expected_app_id"]
 
-    def _run(self, args, body=None):
+    def _run(self, args, body=None, cwd=None):
+        timeout = self.settings["cli_timeout"]
+        if self.read_deadline is not None:
+            timeout = min(timeout, self.read_deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("image budget exhausted")
         try:
             result = self.process(self.argv + args, dumps(body) if body is not None else "",
-                cwd=self.settings["cli_config_dir"], env=self.environment,
-                inherit_env=False, timeout=self.settings["cli_timeout"], max_bytes=4 * 1024 * 1024)
+                cwd=cwd or self.settings["cli_config_dir"], env=self.environment,
+                inherit_env=False, timeout=timeout, max_bytes=4 * 1024 * 1024)
         except ProcessLaunchError:
             raise APIError("lark_cli could not start; no request was launched") from None
         except (OSError, ValueError):
@@ -122,7 +132,8 @@ class LarkCLI(Feishu):
                 # Never include server text, URLs, user identifiers, tokens or raw output.
                 code = error.get("code")
                 suffix = " code=%s" % code if type(code) is int else ""
-                raise APIError("lark_cli rejected request: %s/%s%s" % (category, subtype, suffix))
+                exc = ValidationError if category == "validation" or subtype == "invalid_parameters" else APIError
+                raise exc("lark_cli rejected request: %s/%s%s" % (category, subtype, suffix))
         raise AmbiguousError("lark_cli request failed without a definite rejection; inspect remote state")
 
     def check_configuration(self):
@@ -170,6 +181,23 @@ class LarkCLI(Feishu):
     def request(self, method, path, body=None):
         self.authenticate()
         return self._api(method, path, body)
+
+    def download_image(self, message_id, key, output):
+        """The CLI writes binary data and returns a bare file receipt."""
+        if not re.fullmatch(r"om_[A-Za-z0-9_-]{1,200}", message_id) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", key):
+            raise ValidationError("invalid image source")
+        self.authenticate()
+        output = Path(output)
+        path = "/open-apis/im/v1/messages/" + message_id + "/resources/" + key
+        result = self._run(["api", "GET", path, "--params", dumps({"type": "image"}),
+                            "--as", "bot", "-o", output.name], cwd=str(output.parent))
+        if result.returncode:
+            self._reject(result)
+        receipt = self._json(result.stdout)
+        if (type(receipt) is not dict or type(receipt.get("saved_path")) is not str
+                or (output.parent / receipt["saved_path"]).resolve() != output.resolve()
+                or type(receipt.get("size_bytes")) is not int or receipt["size_bytes"] != output.stat().st_size):
+            raise ValidationError("invalid image download receipt")
 
     def diagnose(self):
         installed = bool(shutil.which(self.argv[0]))

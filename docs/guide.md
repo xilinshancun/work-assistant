@@ -269,7 +269,7 @@ reconcile 只发 GET 并记录显式本地决议，不执行远端写入；它�
 
 ## 未知结果与恢复
 
-可选的本人飞书私聊／测试群 @ 入口见 [入站 V1](inbound.md) 和 [通用配置](../examples/config.inbound.example.json)。默认禁用，由显式前台命令启动官方 CLI 事件流；DS 快答，复杂问题交 Paseo GPT，只读调查并可用一层 CC/Codex 子任务。此入口不改日报调度，不接受其他发送者或任意群授权；真实接入需使用者自行验收。
+[飞书入站](inbound.md)默认关闭。参照[通用配置](../examples/config.inbound.example.json)开启后，用前台命令接收本人私聊和允许群内的 @ 消息。本人的问题可由 DS 快答或交给 Paseo GPT 深度处理。单独启用访客后，其他群成员和机器人也可 @ 助理，通过只读工具查询配置的项目。回复不会 @ 任何人。上线前请核对群成员能看到的内容和访客沙箱范围。
 
 ```sh
 python3 -m work_assistant reconcile RUN_ID
@@ -297,7 +297,7 @@ python3 -m work_assistant publish REPORT_ID --confirm --retry
 
 多个会话可以直接使用同一份配置和 journal，通过 `python3 -m work_assistant.messages` 发送已获授权的定稿文字，无需依赖某个长期在线的主控会话。`chats` 查询机器人可访问的群，`send` 默认 dry-run，`inspect` 只读核对已知消息；完整用法见 [消息命令](messages.md)。
 
-每次逻辑请求使用稳定的 request-id，接力时沿用原 ID、目标和正文。发送回执与读回核验分别记录；结果未知时不换 ID 补发。操作者核实未投递后，可以用显式 `resolve --absent` 记录本地决议，后续新发送仍需用户授权。共享 Skill 负责识别用户意图与目标，命令负责持久化、互斥和回执；出站命令本身不监听聊天；可选的本人入站服务是独立入口，见 [入站 V1](inbound.md)。
+每次逻辑请求使用稳定的 request-id，接力时沿用原 ID、目标和正文。发送回执与读回核验分别记录；结果未知时不换 ID 补发。操作者核实未投递后，可以用显式 `resolve --absent` 记录本地决议，后续新发送仍需用户授权。共享 Skill 负责识别用户意图与目标，命令负责持久化、互斥和回执；出站命令本身不监听聊天。本人和访客的接收规则见[飞书入站](inbound.md)。
 
 日报继续使用文档与摘要卡片的发布流程，不由普通文字命令代替。带两色高亮块的内部数据契约见 [原生高亮块](daily-callouts.md)。
 

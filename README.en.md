@@ -105,7 +105,7 @@ wa example --output practice-project
 - **Does all data stay on the machine?** Storage is local by default; real model and Feishu requests leave the machine. Local-first does not mean offline inference.
 - **How far does non-replay extend?** It is a recovery contract within the same configuration and shared journal, not cross-machine exactly-once delivery. Database copies do not share locks.
 - **What does `verified` prove?** Receipts state the checks performed. Message readback does not prove business truth or that a recipient read it; default card readback does not fully verify URLs and styles.
-- **Does it schedule work or chat with everyone?** There is no built-in scheduler. Optional inbound is disabled by default and limited to the owner and allowed conversations, with additional dependencies and tenant validation.
+- **Does it schedule work or chat with everyone?** There is no built-in scheduler. Feishu intake is off by default. When enabled it accepts owner DMs and owner mentions in allowed groups. A separate opt-in lets other users and bots mention the assistant in those groups for read-only questions about the configured project. Replies contain no mentions, so bots subscribed only to mentions will miss them.
 
 See [capabilities](docs/capabilities.md), the [security model](SECURITY.md), and the [roadmap](docs/positioning.md#下一阶段按什么顺序做).
 
@@ -120,7 +120,7 @@ See [capabilities](docs/capabilities.md), the [security model](SECURITY.md), and
 | Use Feishu messaging, daily documents and owner mentions from an agent | [work-assistant-feishu skill](skills/work-assistant-feishu/SKILL.md) |
 | Write documentation around the reader's task, speed things up without changing results, or write design docs | Standalone skills in [ai-native-playbook](https://github.com/xilinshancun/ai-native-playbook): technical-writing, performance-optimization, design-doc (in Chinese) |
 | Maintain a dated document | [Timeline trees](docs/timeline-trees.md) |
-| Owner-only mentions and deep analysis | [Optional inbound](docs/inbound.md) (disabled by default; additional dependencies and tenant checks) |
+| Owner DMs, group mentions, images, progress cards and guest access | [Optional inbound](docs/inbound.md) (disabled by default; additional dependencies and tenant checks) |
 | Troubleshoot | [Troubleshooting](docs/troubleshooting.md), [security model](SECURITY.md) |
 
 After installing Work Assistant from this checkout, copy or link the entire `skills/work-assistant-feishu/` directory into your agent's skills directory, such as `~/.agents/skills/work-assistant-feishu`. Compare any existing customized copy before replacing it. Start a new session and point the agent to your private Work Assistant configuration.

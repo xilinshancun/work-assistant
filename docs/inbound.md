@@ -1,11 +1,11 @@
-# Opt-in owner-only Feishu intake V1
+# Opt-in Feishu intake
 
 This separate foreground command handles an explicitly enabled owner's direct
-messages or the same owner mentioning the bot in one approved test group. It does
+messages and group mentions. Guest access in approved groups requires a separate opt-in. It does
 not alter daily schedules, report rendering, publishing or outgoing-message
 authorization. It is disabled when `inbound` is absent or `enabled` is false.
-No attachments, group-wide access, business edits, publishing, credential reads
-or automatic retries are authorized by an incoming prompt.
+Incoming text, posts and images cannot authorize edits, publishing, credential reads,
+access to other chats or retries of uncertain actions.
 
 Use [the synthetic example](../examples/config.inbound.example.json) as a template
 in ignored private local configuration. Configure your own official Lark CLI
@@ -23,13 +23,183 @@ and the appropriate DM/group-mention permissions in your own tenant. This module
 does not change subscriptions/scopes in the application console. Paseo must be
 installed and its local daemon authenticated/configured separately. It discovers
 the standard macOS executable when `paseo_argv` is omitted, otherwise uses PATH;
-the example deliberately uses PATH. `gpt_provider` is explicitly `codex` or the
-trusted configured alias `codex-b`; both accept the official `PROVIDER/MODEL`
-combination, with optional `gpt_model`. The alias must already exist in Paseo;
-this module does not create an alias, switch accounts or fall back to another
-provider. Deep processing uses `high` thinking and `auto-review`. DSH uses the
-existing provider config with a maximum 20-second tool-free classification call;
-missing/failed DSH escalates once to Paseo GPT instead of installing everything.
+the example deliberately uses PATH.
+
+Set `inbound.gpt_provider` to an existing Paseo provider. By default,
+`codex` and `codex-b` are allowed. To allow another trusted alias, add it to
+`inbound.gpt_provider_aliases` in your private configuration. For example,
+set the list to `["codex-example"]` before selecting `codex-example`.
+The list defaults to `[]` and accepts up to eight aliases. Each must start
+with `codex-` followed by 1–16 lowercase ASCII letters or digits.
+
+Select a model with `gpt_model` or use `PROVIDER/MODEL`. Check that the
+provider supports the model, `high` thinking and the selected permission mode.
+If the provider lacks the default `auto-review` mode, set `gpt_mode` to `auto`
+for the standard approval flow. Intake never switches accounts or providers.
+
+For the owner, `group_routing` is `auto`. DeepSeek Harness (DSH) gets up to 20 seconds
+to answer without tools or pass the question to Paseo GPT. If DSH fails, the
+question goes to Paseo GPT. Set `group_routing` to `direct` to send every owner
+group mention straight to Paseo GPT, including greetings. Owner DMs without
+images still use DSH first. Image questions bypass DSH. Both paths share the same limit of one active Paseo task.
+
+The default `group_scope` of `test` limits group replies to `test_chat_id`.
+Choose `all` only if the owner wants replies visible in every group the bot joins.
+Both scopes require a bot mention by ID. By default only the owner can ask.
+Changing the scope does not replay ignored messages.
+
+To allow guest questions, merge the following synthetic example into `inbound`.
+Replace all three absolute paths and the model before enabling it. This grants
+users and bots in allowed groups access to answers drawn from the specified
+project. Check that the entire audience may see those answers. Keep the CLI
+config, journal, private history and run directories outside the read root.
+
+```json
+{
+  "guest_enabled": true,
+  "guest_read_root": "/Users/example/work/example-project",
+  "guest_claude_argv": ["/Users/example/.local/bin/claude"],
+  "guest_claude_config_dir": "/Users/example/.claude-guest",
+  "guest_model": "example-model",
+  "guest_owner_label": "Alex", "guest_project_label": "示例项目",
+  "guest_read_exclude": ["scratch"], "guest_read_deny": [],
+  "guest_read_cache_ttl_s": 120, "guest_search_budget_s": 20,
+  "guest_timeout_s": 300, "max_inflight_guest": 2,
+  "guest_max_per_hour": 20, "bot_window_s": 600,
+  "bot_max_per_window": 5, "bot_max_consecutive": 5, "bot_idle_reset_s": 600,
+  "max_images": 4, "max_image_bytes": 10485760,
+  "image_budget_s": 60, "guest_max_image_total_bytes": 15728640,
+  "group_ack_policy": "card", "group_final_delivery": "patch",
+  "thinking_tick_s": 15, "thinking_max_ticks": 40, "thinking_tick_timeout_s": 15
+}
+```
+
+The first five fields enable and configure guests. Set `guest_owner_label`
+to identify the owner in the guest prompt. Set `guest_project_label` to name
+the project in the prompt and on the answer card. Both labels are optional.
+Use 1–32 printable characters after trimming spaces, without line breaks,
+`<` or `>`. Omit or leave a label empty to use generic wording. Keep actual
+labels in private configuration. The labels do not grant access.
+
+Numeric values shown are defaults. The journal counts accepted events.
+Excess requests get no reply.
+Each guest user may ask 20 questions per hour across chats. Each bot or app
+may ask five per 600 seconds across chats. The consecutive limit applies
+separately to the main chat and each topic in that chat. After five consecutive
+requests from any combination of bots, that conversation needs an accepted
+human message or an idle gap longer than `bot_idle_reset_s` to reset the sequence. If omitted,
+this interval follows `bot_window_s`. The per-sender limit still applies.
+
+Guests use a separate FIFO queue and never occupy the owner's Paseo slot.
+Each run needs macOS `sandbox-exec`, authenticated Claude Code, Git and
+`/usr/bin/python3`. Check both layers of protection before rollout.
+
+1. Claude receives no built-in tools. Its only tools come from a read-only
+   MCP server that lists, reads and searches files and reads recent commits.
+   The listener disables slash commands and replaces ASCII `@` with `＠` in
+   untrusted input to prevent automatic file expansion.
+2. The macOS sandbox denies reads under HOME except the directory itself,
+   the configured project, the current run, Claude's executable and installation
+   directories, the configured CA file and the Claude configuration directory.
+   The profile lets the guest read metadata of the folders above the read
+   root, but not list them, because git needs to resolve the full path.
+   Claude can read and write its configuration directory for authentication.
+   Read exceptions there deny access to `CLAUDE.md`, `projects`, `sessions`,
+   `file-history`, `skills`, `commands`, `plugins`, `shell-snapshots`, `session-env`,
+   `backups` and `todos`. Use a dedicated guest config directory if possible.
+   The run directory is writable. Writes to the project are denied. Paths
+   outside HOME remain readable except `guest_deny_paths`, which defaults to
+   `/private/tmp` and `/Volumes`. **Network access remains open.**
+
+The listener loads string entries from the trusted `settings.json` environment.
+Both `TMPDIR` and `CLAUDE_CODE_TMPDIR` point into the private run directory.
+On restart the listener checks the group leader and run path before adopting
+or stopping a process. It never relaunches the guest. If identity checks fail,
+the listener records the first failure time and keeps the slot. If identity
+is still unknown 60 seconds after the configured guest timeout, it sends a
+generic diagnostic, records `identity_unknown` and keeps the run directory.
+The event needs attention even after the diagnostic is delivered.
+
+Each poll revisits `guest_cleanup_pending` records. The listener waits if
+identity is unknown, stops an identified guest, and removes the run directory
+only after the process is gone. Pending cleanup still counts toward
+`max_inflight_guest`. The journal keeps the failure category, exit status
+when available and byte counts. Replies never include raw diagnostics.
+
+The reader answers initialization before indexing. Call `list_files("")`
+to see immediate children of the root, then use a prefix such as `server/`.
+Each child is a unit with its own 120-second cache. Set `guest_read_exclude`
+to the exact child names to skip. The list defaults to `[]`, so no child is
+excluded by name unless you list it. The example excludes `scratch`.
+A repository contributes up to 20,000 tracked files, excluding submodules.
+Git uses the validated metadata directory and work tree. In other directories
+the reader visits at most 20,000 entries per unit, up to 32 levels deep.
+It skips nested repositories and directory symlinks. Regular files directly
+under the root are also eligible. When a nested repository or a limit cuts
+a walk short, listings and searches set `truncated` and report up to 20
+directory paths with reasons in `pruned` for the requested prefix. Check `total` in a listing because
+the output limit can also truncate the returned paths.
+
+Hidden components, dependency and environment directories, key material and
+credential filenames are filtered. Whole words such as `tokens` exclude
+data files such as `tokens/gh.txt`. The name `tokenizers` can contain a
+catalog, and recognized source files such as `tokens/colors.css` remain
+eligible. Review the [exact rules](../work_assistant/project_reader.py) before
+granting access. Each case-insensitive root-relative glob in `guest_read_deny`
+also applies to descendants. For example, `server/docs/private/` hides that
+subtree, and `server` hides the entire unit, including commit history.
+The reader compares deny and exclude rules using Unicode NFC so that
+equivalent spellings of accented names receive the same protection.
+
+File reads and search hits reject symlinks, binary files and files above 2 MiB.
+A listed path can therefore fail to open. The reader replaces recognized
+tokens, credential assignments, URL passwords and PEM private keys with
+`[REDACTED]` before returning text. Redaction is pattern-based. It can miss
+credentials and hide ordinary values. As an extra safeguard, if the reader
+examines more than 50,000 sensitive keys on one line, it masks the line
+from the start of the 50,001st value to the end. Exclude sensitive paths
+and rotate any real key found in the project.
+
+The reader searches only permitted files. For repository searches, Git
+validates the work tree and lists tracked files. Python matches the query
+in the reader, using the same rules for all directories. The query never
+goes to Git because some builds interpret parts of a fixed string as a
+regular expression through PCRE.
+
+Guest search accepts literal substrings of 1 to 200 characters, without
+line breaks or NUL. Use `case_insensitive=true` to ignore case. For example,
+in `api_key="[REDACTED]"`, a search for `api_key` finds the line. A query
+cannot match the mask or span its boundary. A hit normally shows up to
+400 characters of the redacted line. In a case-insensitive search, a
+character such as `ß` can match two characters (`ss`). The reader widens
+the window if needed to show the entire match. An ellipsis (`…`) marks
+each cut. Regular expressions were removed because matches, errors and
+timeouts on the original file could reveal hidden values.
+
+Search shares `guest_search_budget_s` seconds (20 by default) across matching
+units. Set it to an integer from 5 to 120. The whole guest run still has a
+separate `guest_timeout_s` limit (300 seconds by default). When you run the
+reader directly, `--search-budget` accepts 1 to 120 seconds and defaults to 10.
+
+Check `truncated`, `pruned` and `unsearched` before concluding that a search
+covered the project. If Git metadata is broken or the repository root is
+wrong, the reader refuses to walk the repository as a plain directory.
+Search reports `index_error` in `unsearched` and file listings report it
+in `pruned`. The owner must fix the repository before it can be read.
+A file listing also reports `index_error` if indexing a unit times out.
+In either case, the reader continues with the other units.
+
+To collect owner group tasks in one Paseo project, set `paseo_project_id` to its ID.
+Keep `project_id` pointed at the local project with the read grant. The listener
+names each workspace with the local date, time and group label. You can map
+chat IDs to labels in `group_names`. Other groups use the last six characters of
+their chat ID. Labels never grant access.
+
+For a searchable copy, set `group_history_dir` to a private directory you own
+(mode 0700), outside the source repository. Each verified group reply produces
+one 0600 text file with sender class, question and answer, including guests. DMs stay out of this directory.
+A local file error cannot trigger a second send. Keep the original journal for
+delivery status and recovery.
 
 After reviewing local configuration and enabling it explicitly:
 
@@ -46,8 +216,8 @@ CLI environment as outgoing API calls, with stdin PIPE held open. It is ready on
 after the exact stderr marker `[event] ready event_key=im.message.receive_v1`.
 Do not set `--quiet`: stderr sequence gaps/dropped events become durable diagnostic
 records. Raw stderr is not retained. stdout has a dedicated bounded reader; each
-line is validated and journaled before model work. The consumer's exit or invalid
-oversized stream ends the service, without a hidden restart loop. SIGTERM stops
+line is validated and journaled before model work. Either stream drains and skips lines above
+1 MiB and records a diagnostic. Consumer exit ends the service without restart. SIGTERM stops
 only the owned consumer process; agents already launched remain inspectable.
 
 The official stream is **at-most-once** at this integration boundary. The bus
@@ -59,31 +229,67 @@ does not turn the official bus into a durable queue.
 Events are flattened JSON lines. `content` is already human-readable text, not
 another JSON envelope. `message_id` (not event_id) plus configured App ID supplies
 the durable deduplication key. Mentions use `mentions[].id`, never display names.
-Only `sender_type=user` and the configured owner's exact open_id are accepted.
-DMs must be p2p; groups must match the single test chat and mention the bot's
-verified open_id. Nontext, old, future, malformed, bot/app/nonowner messages are
-ignored with zero replies. Ignored records retain minimal metadata, and malformed
+Only a user with the configured owner's open_id can send a DM. Group senders
+can be users, bots or apps. Self, unsupported types, stale or future messages,
+malformed events and unauthorized senders receive no reply. Ignored records retain minimal metadata, and malformed
 records only a line hash/reason; unrelated message text is not copied. Accepted
 text is saved to a private 0600 artifact and referred to by hash. Unknown fields
 cannot change project, recipients, providers or authority.
 
-DS returns only `wa.inbound.v1` with exact `schema,decision,answer,confidence,reason`
+Inside a Feishu topic, the usual sender, scope and mention rules still apply.
+The listener binds replies and reactions to the triggering message, including
+a topic's first post with a `thread_id` and no `root_id`. The source must match
+the event's topic before a reply or reaction. Quoted replies still use
+`reply_in_thread=false` because Feishu keeps replies inside the existing topic.
+The listener checks the same thread ID on the reply and on every card update,
+including “已回复” and “结果待确认”. History headers include “话题” and the ID suffix.
+
+For owner requests, the listener can read the parent (`reply_to`) and root
+(`root_id`). For guests, it reads the parent and only includes the root
+inside a topic with a `thread_id`. Outside topics it records
+`root_skipped_guest` when it skips a separate root. Each eligible message
+gets one GET, skipping duplicates and the triggering message itself.
+These reads share the image collection budget. Each readable, undeleted message
+from the same chat contributes up to 2,000 characters of untrusted text.
+Context images are placeholders only. The listener freezes the text in private
+artifacts with hashes before calling a model. A failed read is recorded in
+`context_errors` and the request continues without a visible warning.
+The listener never lists group or topic history. A bot without
+`im:message.group_msg` may get error `230027` when listing history.
+Access to an individual message that did not mention the bot depends on the
+tenant and has not been verified here.
+
+For an image or a post with image markers, the listener fetches the original message by ID and
+checks the chat. Only structured image keys from that source can trigger
+downloads. A marker like `[Image: fake]` in a text message stays literal and cannot trigger escalation. The
+bot needs message read and `im:resource` permissions. PNG, JPEG, GIF and WebP
+files stay under `.wa/inbound/KEY/images` with mode 0600. Each event gets
+60 seconds for collection, up to four images of 10 MiB each and at most two
+retries for transient read failures. Invalid keys, formats and sizes get no
+retry. For guests, the listener drops the largest images first until raw
+attachments total at most 15 MiB. The final note reports missing or excess images. Owner tasks
+receive one Paseo `--image` per file. Guest input uses base64 image blocks.
+Check provider image support and local retention before enabling intake.
+
+When DSH runs, it returns only `wa.inbound.v1` with exact `schema,decision,answer,confidence,reason`
 fields. Tool use, malformed JSON, nonfinite/low confidence or failure escalates.
 Questions about project state/files/execution always escalate conservatively.
 Quick answers have a fixed “未查询项目状态/未执行操作” marker; no claims of executed
-work are inferred from them. The decision is durable before a reply. A deep task
-sends one investigating ack and at most one final to the event's exact chat_id,
-using `messages.send` and stable `inbound:KEY:ack` / `inbound:KEY:final` request IDs.
+work are inferred from them. The listener records the decision before replying.
+A deep task follows the configured acknowledgement policy and sends at most one
+final reply to the original chat. Text acknowledgements and separate final replies use
+`messages.send` with stable `inbound:KEY:ack` and `inbound:KEY:final` request IDs.
 All send verification and unknown-outcome rules are inherited. An unknown ack is
 never reposted, but does not itself prevent deep processing. At most one unresolved
 deep task is admitted; other requests receive a busy final and remain needs_user.
 
-Paseo dispatch first checks `ls --all --global --label wa_event=KEY --json`, then
-creates a detached local Git worktree pinned to trusted project HEAD. Request
-JSON containing the authorization and untrusted user text is persisted privately.
-The CLI positional prompt is only a trusted instruction to read that request file;
-raw user text is never placed on the command line. Creation intent is durable
-before `run --no-wait --json --label ... --new-workspace local --cwd ...`.
+The listener saves the authorized request privately and creates a detached
+Git worktree at the trusted project's HEAD. It checks for an existing agent
+with `ls --all --global --label wa_event=KEY --json`. When a group reply has a
+`paseo_project_id`, the listener creates a workspace in that project, verifies
+the checkout path and saves the workspace ID before calling `run --workspace`.
+Other requests use `run --new-workspace local --cwd`. The listener records
+launch intent before either command. Raw user text stays off the command line.
 Paseo's `created` acknowledgement is not task completion. After launch only the
 known ID is polled; no `send` or new prompt occurs during recovery. Caller PASEO_*
 scope is excluded from child CLI environment to avoid inheriting another session.
@@ -103,7 +309,7 @@ and random nonce with bounded plain text and `outbound_guard`. It alone never
 proves success: an initial `inspect` must be idle, `wait ID --timeout 1s --json`
 must report idle, and an independent fresh `inspect --json` must again report
 Status=idle and PendingPermissions=[]. Running snapshots return immediately so
-new DS requests do not wait behind the deep agent. Timeouts keep
+the listener can process new messages while the agent runs. Timeouts keep
 waiting without a new prompt. Transient read-only CLI lookup/inspection failures
 retain the original state and record a consecutive count and timestamp. A successful
 query clears the count; only ten consecutive failures consume a diagnostic final.
@@ -119,10 +325,11 @@ changed HEAD is rejected. No edits are applied/merged/cleaned automatically.
 
 The immutable request permits the deep GPT to use one level of CC/Codex children
 only in the same isolated workspace, inheriting the identical read/external-effect
-restrictions and prohibiting grandchildren. This is a **task contract and
-auto-review policy, not an OS-enforced read-only sandbox**. Agents run as the same
-OS user and may technically access other local files or services; V1 consequently
-remains owner-only test scope. Model output cannot increase any configured grant.
+restrictions and prohibiting grandchildren. Both permission modes rely on these
+instructions for read-only behavior. Agents run as the same OS user and may
+access other local files or services. Only owner messages can enter this path. Choose the group scope
+with the audience in mind. Model output cannot increase
+any configured grant.
 
 Inspect and resolve without a new prompt:
 
@@ -134,6 +341,16 @@ flock. Stopping intake does not stop/relaunch a Paseo agent already dispatched.
 python3 -m work_assistant.inbound inspect inbound_KEY --config config.local.json
 python3 -m work_assistant.inbound resolve inbound_KEY --absent --reason 'Operator independently checked original creation' --confirm --config config.local.json
 ```
+
+To stop a guest or revisit a pending cleanup, use the original event key.
+
+```sh
+python3 -m work_assistant.inbound resolve inbound_KEY --guest --reason 'Operator is closing the guest run' --confirm --config config.local.json
+```
+
+The command rechecks identity, stops a matching guest if necessary, removes
+the run directory and records the operator reason. It sends no reply.
+If identity remains unknown, cleanup stays pending and the slot stays occupied.
 
 When creation intent lacks an ID, inspection uses only the original label and
 cwd: exactly one match may be adopted for polling, zero remains unknown and
@@ -159,7 +376,7 @@ New quick/deep answer finals use the shared bounded display-only card path:
 a blue “快速回答” / “深度分析” header, a small gray status note, a divider and
 the original answer in `plain_text` (Markdown symbols are not interpreted).
 Before freezing, the card must pass the existing card validator and 16 KiB UTF-8
-file limit. Unsupported content (such as a bare HTTP URL) or JSON expansion above
+file limit. For owner replies outside card mode, unsupported content (such as a bare HTTP URL) or JSON expansion above
 that limit falls back to complete text: `【快速回答/深度分析】`, the status on its
 own line, a blank line, then the unchanged answer. Nothing is truncated; a text
 payload that also exceeds the shared limit is rejected before freezing or send
@@ -167,7 +384,8 @@ intent. Recovery never reselects the format of this fallback.
 Quick notes state that no project state was queried and no operation executed.
 Deep notes distinguish completed analysis from a result needing confirmation;
 isolated unapplied changes are explicitly labeled as not applied or merged.
-Acknowledgements and diagnostics remain text. Existing display-card size/content
+Guest answers always use cards. Guest and card-mode answers strip HTTP(S) schemes.
+Group replies neutralize mentions. Existing display-card size/content
 limits and readable-projection GET verification still apply; visual appearance
 is not independently verified by the offline tests.
 
@@ -178,18 +396,18 @@ remain text, retaining their bytes/hash and stable `inbound:KEY:final` request I
 Interrupted or unknown final intent never automatically resends either format.
 
 New reply intents pin the trusted event's original `message_id` and chat, never a
-model-selected message or the ack's ID. Group acknowledgements request a topic
+model-selected message or the ack's ID. Group text acknowledgements request a topic
 reply; p2p acknowledgements use the supported non-threaded quote path. The text is
 “收到，正在处理；完成后会回复这条消息。”, without internal workspace details.
-Quick, deep and clarification finals request a native quote of the original user
+Separate quick, deep and clarification finals request a native quote of the original user
 message with `reply_in_thread=false`. The shared messages adapter verifies the
 source by GET before POST, journals its relationships and verifies the returned
 parent/root/thread alongside identity, chat and content. Reply failure never
 falls back to ordinary chat send.
 
 Requested main/thread placement and observed placement are separate receipts.
-An existing topic can force a false reply to remain inside it; creating a topic
-for an ack can affect the subsequent final's placement. Synthetic protocol tests
+When an event has no thread ID, creating a topic for an acknowledgement can
+affect where the final reply appears. Synthetic protocol tests
 do not prove live visual placement, and no main-chat guarantee is claimed before
 deployment validation. Such a difference is recorded, never repaired by reposting.
 The planned final freezes `final_delivery` with the payload format/hash; the
@@ -197,7 +415,7 @@ send intent stores that same delivery context. Legacy frozen plans/intents witho
 delivery fields retain their original ordinary-send behavior. Completed/unknown
 old actions are not migrated or replayed.
 
-Trusted `inbound.group_ack_policy` accepts `thread` (default), `none` or `reaction`, affecting
+Trusted `inbound.group_ack_policy` accepts `thread` (default), `none`, `reaction` or `card`, affecting
 groups only. `none` omits the separate acknowledgement and records
 `ack_skipped.reason=trusted_group_ack_policy_none`; it creates neither ack intent
 nor a fabricated receipt. The final still quotes the original user message once.
@@ -209,12 +427,42 @@ settings hash so old frozen plans remain recoverable; all other configuration
 identity/authority checks remain in force. An already recorded ack skip remains
 skipped rather than being recreated after a later preference change.
 
+With `card`, the quoted “正在思考” card starts with “处理中” or “排队中”.
+After a minute, elapsed time appears in minutes and seconds. The listener updates
+elapsed time at most once per poll, every `thinking_tick_s` seconds (minimum
+10) up to `thinking_max_ticks` times. Progress updates cap CLI calls at
+`thinking_tick_timeout_s` or the configured CLI timeout, whichever is shorter.
+The bot needs message update permission.
+If the initial POST is known never to have started, the listener tries a
+reaction. An unverified initial card or progress update stops further updates
+and leaves the answer as a separate quoted reply.
+
+With `group_final_delivery` set to `patch` (the default), the answer replaces
+the verified progress card in place using `messages.update_card`. This
+produces no new receive event. If preflight proves
+the PATCH never started, the listener sends one separate quoted reply using
+`inbound:KEY:final-reply`. After an interrupted preflight, a missing
+receipt requires checking the shared journal. The fallback is allowed only
+when no update intent exists and the action is absent or still in a known
+pre-send state with no acknowledgement or pending request. An uncertain final
+PATCH leaves `final_unknown` and never triggers a replacement POST or PATCH.
+
+Set `group_final_delivery` to `new_message` to send a new quoted reply.
+**Replies never mention anyone. A bot subscribed only to mentions will
+not receive them.** After verifying the reply, the listener changes the
+progress card to “已回复”. If delivery is uncertain, it tries once to mark
+the card “结果待确认”. Neither update can resend the answer.
+
+The event freezes its delivery choice. Both delivery preferences and the
+tick settings are excluded from the authority hash. Guest, rate and image
+settings affect that hash. Finish pending work before changing them.
+
 With `reaction`, a newly accepted group event freezes its `ack_mode` and trusted
 `ack_reaction` (`Get` by default; only `Get`, `OK`, `OnIt`) before classification.
 It first tries one bot reaction on the original user's message, for both quick
 answers and escalations; it sends no separate text/topic ack. The durable stream
 reader still only journals events: reaction work runs in the foreground processing
-loop before DS, so network calls do not block the event-reader thread. This is
+loop before routing, so network calls do not block the event-reader thread. This is
 receipt acknowledgement, not a claim that investigation or execution is complete.
 Private-chat text acknowledgements retain their previous behavior.
 

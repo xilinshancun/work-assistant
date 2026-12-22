@@ -201,8 +201,10 @@ def list_reactions(settings, chat_id, message_id, emoji="Get", process=None):
 
 
 def add(store, settings, request_id, chat_id, message_id, emoji="Get", confirm=False, process=None,
-        budget_s=None, clock=time.monotonic):
+        budget_s=None, clock=time.monotonic, expected_thread_id=None):
     validate(settings, chat_id, message_id, emoji)
+    if expected_thread_id is not None:
+        messages._id(expected_thread_id, "expected thread", "omt_")
     if type(confirm) is not bool:
         raise ReactionError("confirm must be an explicit boolean")
     if budget_s is not None and (type(budget_s) not in (int, float) or not math.isfinite(budget_s)
@@ -214,7 +216,8 @@ def add(store, settings, request_id, chat_id, message_id, emoji="Get", confirm=F
     target = digest(["reaction", "bot", app, chat_id, message_id, emoji])
     with store.inspection_lock(["reaction-request:" + digest(request_id), "reaction-source:" + target]):
         record = _find(store, ident)
-        if record and (record["data"]["request_id"] != request_id or record["data"]["target_hash"] != target):
+        if record and (record["data"]["request_id"] != request_id or record["data"]["target_hash"] != target
+                       or record["data"].get("expected_thread_id") != expected_thread_id):
             raise ReactionError("request-id belongs to a different reaction source/app/emoji")
         if not confirm:
             return {"status": "dry_run", "action_id": ident, "request_id": request_id, "identity": "bot",
@@ -227,14 +230,14 @@ def add(store, settings, request_id, chat_id, message_id, emoji="Get", confirm=F
         with store.transaction():
             record = store.record(KIND, {"schema": "wa.reaction.v1", "request_id": request_id,
                 "identity": "bot", "expected_app_id": app, "chat_id": chat_id, "message_id": message_id,
-                "emoji_type": emoji, "target_hash": target, "status": "preparing", "verification_status": "not_added",
+                "emoji_type": emoji, "target_hash": target, "expected_thread_id": expected_thread_id, "status": "preparing", "verification_status": "not_added",
                 "reaction_id": None, "post_intent": None}, ident=ident)
         try:
             client = LarkCLI(settings, process=attempt)
             attempt.argv_length = len(client.argv)
             client.authenticate()
             attempt.phase = "source"
-            source = messages._reply_source(client, message_id, chat_id)
+            source = messages._reply_source(client, message_id, chat_id, expected_thread_id)
             attempt.phase = "list"
             matches = _matches(client, message_id, app, emoji)
             record = messages._save(store, record, source=source)

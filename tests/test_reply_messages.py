@@ -108,6 +108,46 @@ class ReplyMessageTests(unittest.TestCase):
                 self.assertTrue(self.send("matrix-" + str(index), thread=thread)["no_op"])
                 self.assertEqual(len(self.transport.calls), before)
 
+    def test_reply_in_existing_topic_can_point_to_source_or_topic_root_but_must_be_consistent(self):
+        self.transport.sources["om_source"].update(
+            parent_id="om_root", root_id="om_root", thread_id="omt_existing")
+        for index, thread in enumerate((True, False)):
+            self.transport.relation = {"parent_id": "om_source", "root_id": "om_root", "thread_id": "omt_existing"}
+            result = self.send("child-" + str(index), thread=thread)
+            self.assertEqual(result["verification_status"], "verified")
+            self.assertTrue(result["reply_ack_checks"]["reply_parent"])
+            for change in ({"parent_id": "om_root"}, {"parent_id": "om_sibling"}, {"root_id": "om_other"},
+                           {"thread_id": "omt_other"}, {"chat_id": "oc_other"}):
+                with self.subTest(thread=thread, change=change):
+                    self.transport.message_changes = change
+                    self.assertEqual(self.inspect(result)["status"], "verification_pending")
+            self.transport.message_changes = {}
+            self.assertEqual(self.inspect(result)["verification_status"], "verified")
+        self.assertEqual(len(self.transport.posts()), 2)
+
+    def test_inspect_old_topic_child_receipt_only_recovers_matching_parent_without_repost(self):
+        self.transport.sources["om_source"].update(
+            parent_id="om_root", root_id="om_root", thread_id="omt_existing")
+        self.transport.relation = {"parent_id": "om_source", "root_id": "om_root", "thread_id": "omt_existing"}
+        for index, change in enumerate(({}, {"parent_id": "om_sibling"}, {"chat_id": "oc_other"},
+                                       {"root_id": "om_other"}, {"thread_id": "omt_other"})):
+            with self.subTest(change=change):
+                self.source.write_text("Legacy child " + str(index))
+                self.transport.ack_changes = change
+                result = self.send("legacy-child-" + str(index), thread=True)
+                record = self.store.get(result["action_id"])
+                old_ack = dict(record["data"]["reply_ack_checks"], reply_parent=False)
+                messages._save(self.store, record, reply_ack_checks=old_ack, status="verification_pending",
+                               verification_status="verification_pending", verified_at=None)
+                before = len(self.transport.calls)
+                readback = self.inspect(result)
+                self.assertEqual(readback["verification_status"], "verification_pending" if change else "verified")
+                self.assertEqual(readback["reply_ack_checks"], old_ack)
+                message_calls = [c for c in self.transport.calls[before:] if "/im/v1/messages" in c[1]]
+                self.assertEqual([c[0] for c in message_calls], ["GET"])
+                self.assertTrue(message_calls[0][1].endswith("/" + result["message_id"]))
+        self.assertEqual(len(self.transport.posts()), 5)
+
     def test_wrong_source_chat_deleted_or_bad_source_relationship_never_posts(self):
         for index, change in enumerate(({"chat_id": "oc_other"}, {"message_id": "om_wrong"},
                 {"deleted": True}, {"root_id": "wrong"}, {"thread_id": 1})):

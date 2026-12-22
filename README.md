@@ -105,7 +105,7 @@ wa example --output practice-project
 - **数据是不是全程不出本机？** 本地存储是默认；真实模型和飞书调用仍会离开本机。不要把 local-first 当成离线推理。
 - **“不重放”保证到哪里？** 同一配置和共享 journal 内的恢复契约；不是跨机器 exactly-once。复制数据库不能提供跨副本互斥。
 - **`verified` 是什么？** 具体检查范围写在回执里。消息回读不证明业务事实正确或对方已读；默认卡片回读不完整核验 URL 和样式。
-- **能自动定时或面向所有人聊天吗？** 不内置调度器；可选入站默认关闭，目前限定本人和允许的会话，需额外依赖与租户验收。
+- **能自动定时或面向所有人聊天吗？** 没有内置调度器。飞书入站默认关闭。开启后只接收本人的私聊和允许群内本人的 @ 消息。另行启用访客后，群成员和其他机器人也可以 @ 助理，通过只读工具查询配置的项目。助理回复不 @ 任何人，只订阅 @ 事件的机器人收不到回复。
 
 见[能力边界](docs/capabilities.md)、[安全模型](SECURITY.md)和[路线图](docs/positioning.md#下一阶段按什么顺序做)。
 
@@ -120,7 +120,7 @@ wa example --output practice-project
 | 给编码 Agent 安装飞书数字分身 skill | [work-assistant-feishu](skills/work-assistant-feishu/SKILL.md)（消息、固定文档日报、本人 @ 和私聊） |
 | 让 Agent 按读者任务写作、做"更快且结果不变"的优化，或写设计文档 | [ai-native-playbook](https://github.com/xilinshancun/ai-native-playbook) 中的 technical-writing、performance-optimization、design-doc 等独立 skill |
 | 固定文档按日期累积、历史补录 | [Timeline 文档树](docs/timeline-trees.md) |
-| 本人 @ 助理、DS 快答与深度分析 | [可选入站](docs/inbound.md)（默认关闭，需额外依赖与租户验收） |
+| 私聊、群内 @、图片提问、进度卡片与访客只读查询 | [可选入站](docs/inbound.md)（默认关闭，需额外依赖与租户验收） |
 | 出错或结果不明 | [排障](docs/troubleshooting.md)、[安全模型](SECURITY.md) |
 
 从当前源码安装 Work Assistant 后，将完整的 `skills/work-assistant-feishu/` 目录复制或链接到你的 Agent 技能目录，例如 `~/.agents/skills/work-assistant-feishu`。如果已有同名定制版，先比对本地绑定和操作要求。重新打开会话后，告诉 Agent 使用哪份私有 Work Assistant 配置。飞书身份、收件人和监听范围由该配置决定。

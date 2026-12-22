@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 from work_assistant.config import load, doctor
@@ -73,8 +74,10 @@ class LarkCLITests(Base):
             "LARKSUITE_CLI_PROFILE": "old-profile", "LARK_CHANNEL": "1", "OPENCLAW_HOME": "old", "HERMES_HOME": "old"})
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.pacing = patch("work_assistant.lark_cli.time.sleep")
-        self.pacing.start()
+        # Skip adapter pacing only. Patching time.sleep globally also
+        # disables the process monitor's polling delay and starves the fixture.
+        self.pacing = patch("work_assistant.lark_cli.time", wraps=time)
+        self.pacing.start().sleep.side_effect = lambda _: None
         self.addCleanup(self.pacing.stop)
         self.task()
         self.report = generate_report(self.s, self.p["id"], "2026-01-15")
