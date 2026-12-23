@@ -12,7 +12,7 @@ class NoHost:
     def start_task(self, day_ref, title, prompt_file, labels):
         raise NotStarted('no deep-task host')
 
-    def lookup(self, key, cwd):
+    def lookup(self, key, cwd, quick=False):
         raise NotStarted('no deep-task host')
 
     def inspect(self, task):

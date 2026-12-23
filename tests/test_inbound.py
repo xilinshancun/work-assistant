@@ -55,8 +55,8 @@ class FakeWorktrees:
 
 class FakePaseo:
     def __init__(self):self.calls=[];self.workspaces=[];self.matches=[];self.crash=None;self.state='terminal';self.output=True;self.nonce_bad=False
-    def lookup(self,key,cwd):self.calls.append(('lookup',key,cwd));return self.matches
-    def call(self,args,cwd):
+    def lookup(self,key,cwd,timeout=None):self.calls.append(('lookup',key,cwd));return self.matches
+    def call(self,args,cwd,timeout=None):
         assert args==['workspace','ls','--background','--json']
         return self.workspaces
     def create_workspace(self,cwd,title):

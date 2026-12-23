@@ -11,7 +11,7 @@ from unittest.mock import patch
 import test_inbound as base
 import test_inbound_extended as ext
 from work_assistant import inbound, inbound_guest, inbound_ledger
-from work_assistant.hosts.base import TaskRef, Unknown, ProtocolError, NotStarted, QueryError
+from work_assistant.hosts.base import TaskRef, Unknown, ProtocolError, NotStarted, QueryError, Ambiguous
 from work_assistant.hosts import paseo as host_module
 from work_assistant.hosts.paseo import Paseo, PaseoHost, Worktrees
 from work_assistant.process import ProcessResult
@@ -331,6 +331,73 @@ class LedgerTests(unittest.TestCase):
         self.paseo.matches = []
         self.assertFalse(self.engine.resolve(r['id'], True, 'deleted')['data']['gpt_unresolved'])
 
+    def test_only_deep_tasks_query_the_host(self):
+        self.options.update(guest_enabled=True)
+        with patch.object(self.engine.host, 'ensure_day', side_effect=QueryError('synthetic')) as query, \
+                patch.object(self.engine.guest, 'launch', side_effect=lambda r: self.engine.save(r,status='guest_running')):
+            guest = self.engine.advance(self.accept(**ext.GROUP, message_id='om_guest', sender_id='ou_guest'))
+            self.assertEqual(guest['data']['status'], 'guest_running')
+            notice = self.accept(**ext.GROUP, message_id='om_notice', sender_id='ou_guest', message_type='file')
+            self.assertEqual(self.engine.advance(notice)['data']['status'], 'completed')
+            self.assertEqual(self.engine.advance(self.accept(message_id='om_quick'))['data']['status'], 'completed')
+        query.assert_not_called()
+        self.assertFalse(self.paseo.calls)
+
+    def at(self, record, clock):
+        with patch.object(inbound.time, 'time', return_value=clock):
+            return self.engine.advance(self.store.get(record['id']))
+
+    def test_transient_host_failure_waits_without_blocking_then_launches_once(self):
+        clock = time.time()
+        for i, stage in enumerate(('ensure_day','lookup')):
+            with self.subTest(stage=stage):
+                target = getattr(self.engine.host, stage)
+                failures = [QueryError('synthetic'), Unknown('synthetic') if not i else QueryError('synthetic')]
+                calls = []
+                def flaky(*args, **kwargs):
+                    calls.append(args)
+                    if failures:
+                        raise failures.pop(0)
+                    return target(*args, **kwargs)
+                self.paseo.matches = []
+                before = sum(c[0] == 'run' for c in self.paseo.calls)
+                with patch.object(self.engine.host, stage, flaky):
+                    with patch.object(inbound.time, 'time', return_value=clock):
+                        r = self.deep(message_id='om_retry'+str(i), **ext.GROUP)
+                    self.assertEqual(r['data']['status'], 'escalating')
+                    r = self.at(r, clock+1)
+                    self.assertEqual(len(calls), 1)
+                    # Another conversation is answered while this one waits.
+                    self.ds.value = base.decision()
+                    self.assertEqual(self.engine.advance(self.accept(message_id='om_other'+str(i)))['data']['status'], 'completed')
+                    r = self.at(r, clock+inbound.DISPATCH_BACKOFF[0]+1)
+                    self.assertEqual((r['data']['status'],len(calls)), ('escalating',2))
+                    r = self.at(r, clock+sum(inbound.DISPATCH_BACKOFF[:2])+2)
+                self.assertEqual(r['data']['status'], 'gpt_running')
+                self.assertEqual(sum(c[0] == 'run' for c in self.paseo.calls), before+1)
+                self.engine.save(r, status='completed', gpt_unresolved=False)
+
+    def test_host_failures_end_with_exact_instructions(self):
+        clock = time.time()
+        for i, (error, attempts, text) in enumerate([
+                (QueryError('synthetic'), len(inbound.DISPATCH_BACKOFF)+1, '确认 Paseo 正在运行后重新提问'),
+                (Ambiguous('synthetic'), 1, '只留一个，归档其余的，再重新提问')]):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(self.engine.host, 'ensure_day', side_effect=error) as query:
+                with patch.object(inbound.time, 'time', return_value=clock):
+                    r = self.deep(message_id='om_down'+str(i), **ext.GROUP)
+                for step in range(1, 12):
+                    r = self.at(r, clock+step*1000)
+                self.assertEqual(query.call_count, attempts)
+                self.assertEqual(r['data']['status'], 'needs_user')
+                self.assertIn(text, self.replies[-1][2])
+                self.assertEqual(self.row(r)[0]['status'], '未答出')
+        self.assertFalse([c for c in self.paseo.calls if c[0] == 'run'])
+        self.assertEqual(self.deep(message_id='om_up', **ext.GROUP)['data']['status'], 'gpt_running')
+
+    def test_backoff_covers_an_interrupted_workspace_creation(self):
+        self.assertGreater(sum(inbound.DISPATCH_BACKOFF), host_module.CREATE_SETTLE_S)
+
 
 class AdapterTests(unittest.TestCase):
     def setUp(self):
@@ -443,6 +510,18 @@ class AdapterTests(unittest.TestCase):
         self.rows.append(dict(self.workspace, name='改过的名字'))
         self.assertEqual(self.ensure(self.clock+10**6).id, 'wks_fixture')
         self.assertEqual(self.creations(), 1)
+
+    def test_queries_before_dispatch_use_a_short_timeout(self):
+        seen = []
+        def process(argv, stdin, **kw):
+            seen.append(kw['timeout'])
+            return ProcessResult('[]') if argv[1] == 'ls' else ProcessResult(dumps([self.workspace]))
+        self.options['cli_timeout'] = 75
+        self.cli.process = process
+        self.ensure()
+        self.host.lookup('inbound_'+'a'*32, str(self.folder), quick=True)
+        self.assertEqual(seen, [host_module.QUERY_TIMEOUT_S]*2)
+        self.assertLessEqual(host_module.QUERY_TIMEOUT_S, 10)
 
     def test_stopped_agents_are_distinguished_from_waiting_ones(self):
         base_row = dict(Id='agent_fixture', Cwd=str(self.folder), PendingPermissions=[])

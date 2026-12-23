@@ -19,12 +19,14 @@ AGENT_STOPPED = '深度处理未正常结束，请查看 agent {}。'
 RESULT_MISSING = '深度处理已结束，但没有可读且可核对的结果；请查看 agent {}。'
 PROCESSING_FAILED = '处理遇到问题，请检查本地记录 {}；未重新派发或重发操作。'
 LAUNCH_UNCONFIRMED = '没有查到这次深度任务，已停止等待，也没有重新派发。请重新提问。'
+HOST_UNAVAILABLE = '暂时连不上 Paseo，这次深度任务没有启动。请确认 Paseo 正在运行后重新提问。'
+WORKSPACE_AMBIGUOUS = '当天的群聊记录在 Paseo 里有多个工作区，这次深度任务没有启动。请只留一个，归档其余的，再重新提问。'
 EMPTY_ANSWER = '未取得可显示的回答。'
 UNSAFE_ANSWER = '回答包含无法展示的内容，已省略。'
 # Older records keep the wording that was delivered at the time.
 FAILURE_NOTICE = re.compile('|'.join(re.escape(text).replace(re.escape('{}'), r'\S+') for text in (
     GROUP_FAILURE, AGENT_STOPPED, RESULT_MISSING, PROCESSING_FAILED, LAUNCH_UNCONFIRMED,
-    EMPTY_ANSWER, UNSAFE_ANSWER,
+    HOST_UNAVAILABLE, WORKSPACE_AMBIGUOUS, EMPTY_ANSWER, UNSAFE_ANSWER,
     '未取得可用的只读分析结果，请联系管理员检查。', '处理超时，请缩小问题范围后再试',
     *(text for _, text in FAILURES.values()))))
 TERMINAL = {'completed', 'final_unknown', 'final_failed', 'needs_user', 'resolved_absent'}

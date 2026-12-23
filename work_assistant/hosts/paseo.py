@@ -12,6 +12,8 @@ APP = '/Applications/Paseo.app/Contents/Resources/bin/paseo'
 # A killed or timed-out CLI may leave a request that the daemon finishes later.
 # Longer than the default CLI timeout, so a listing after it settles the outcome.
 CREATE_SETTLE_S = 120
+# Queries before a launch run in the message loop, so a stuck daemon must fail fast.
+QUERY_TIMEOUT_S = 10
 
 
 def prepare_paseo(value, base):
@@ -75,16 +77,16 @@ class Paseo:
         return self._output(['logs',agent_id(bid),'--filter','tools','--tail','40'],cwd,
                             timeout=min(self.settings.get('thinking_tick_timeout_s',15),self.settings['cli_timeout']))
 
-    def call(self,args,cwd,mutating=False):
-        output=self._output(args,cwd,mutating)
+    def call(self,args,cwd,mutating=False,timeout=None):
+        output=self._output(args,cwd,mutating,timeout)
         try:return strict_json(output)
         except (ValueError,TypeError,RecursionError):
             raise ProtocolError('Paseo returned malformed structured output') from None
 
-    def lookup(self,key,cwd):
+    def lookup(self,key,cwd,timeout=None):
         # ls --all covers archived/background agents; JSON rows use full id,
         # not shortId. CLI shortens home in cwd, so expand before comparison.
-        value=self.call(['ls','--all','--global','--label','wa_event='+key,'--json'],cwd)
+        value=self.call(['ls','--all','--global','--label','wa_event='+key,'--json'],cwd,timeout=timeout)
         if type(value) is not list or len(value)>100:
             raise ProtocolError('Paseo label lookup must return a bounded array')
         result=[]
@@ -239,7 +241,8 @@ class PaseoHost:
 
     def _list(self, folder):
         """Return active workspaces in this folder as {id: name}. Archived ones are not listed."""
-        rows = self.cli.call(['workspace', 'ls', '--background', '--json'], str(folder))
+        rows = self.cli.call(['workspace', 'ls', '--background', '--json'], str(folder),
+                             timeout=min(QUERY_TIMEOUT_S, self.settings['cli_timeout']))
         if not isinstance(rows, list):
             raise ProtocolError('invalid workspace listing')
         found = {}
@@ -346,8 +349,10 @@ class PaseoHost:
             raise Unknown('task launch unresolved') from exc
         return TaskRef(bid, cwd)
 
-    def lookup(self, key, cwd):
-        return self.cli.lookup(key, cwd)
+    def lookup(self, key, cwd, quick=False):
+        if not quick:
+            return self.cli.lookup(key, cwd)
+        return self.cli.lookup(key, cwd, timeout=min(QUERY_TIMEOUT_S, self.settings['cli_timeout']))
 
     def inspect(self, task):
         return self.cli.inspect(task.id, task.cwd)

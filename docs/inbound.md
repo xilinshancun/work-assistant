@@ -285,7 +285,9 @@ comes from the message time in `inbound.timezone` at acceptance. For example,
 a synthetic question at 09:15 in the 示例组 topic appears under that day's
 folder with a name starting `09-15-00 · 示例组 · 话题`. Set `group_names`
 for recognizable names. Unnamed groups display 群聊. Only owner deep tasks
-also appear as agent tabs. Guest runs stay in their sandbox.
+also appear as agent tabs. Guest runs stay in their sandbox. The listener
+creates the day's workspace with its first deep task. On a day without one,
+open the dated folder as a workspace yourself.
 
 Set `group_history_dir` to a private directory outside the source repository
 and guest read root. It defaults to `<state_dir>/inbound-history`. Set
@@ -455,6 +457,13 @@ or creates one. A failed listing never counts as absence. After an ambiguous
 or interrupted creation, the listener waits 120 seconds and lists again before
 it may create a workspace. If several workspaces share the day folder and none
 is the recorded one, archive all but one and ask again.
+
+Guest messages, quick answers and notices never call Paseo. Both queries before
+a launch, the workspace listing and the label lookup, time out after 10 seconds.
+If one fails, or an earlier creation is still settling, the question waits while
+other messages continue. The listener retries after 2, 10, 30 and 120 seconds.
+Nothing has been launched at this point. It then replies “暂时连不上 Paseo”.
+Start Paseo and ask again.
 
 If a launch has an unknown outcome, the listener only looks up its label.
 When a successful lookup still finds nothing ten minutes after the launch, the

@@ -16,9 +16,9 @@ import unicodedata
 from .config import load, resolve_path
 from .executors import Providers
 from . import hosts
-from .hosts.base import ProtocolError, QueryError, NotStarted, TaskRef, private_write, read_result, task_dir
+from .hosts.base import ProtocolError, QueryError, NotStarted, Unknown, Ambiguous, TaskRef, private_write, read_result, task_dir
 from .inbound_ledger import (Ledger,GROUP_FAILURE,AGENT_STOPPED,RESULT_MISSING,PROCESSING_FAILED,
-                             LAUNCH_UNCONFIRMED,EMPTY_ANSWER,UNSAFE_ANSWER)
+                             LAUNCH_UNCONFIRMED,HOST_UNAVAILABLE,WORKSPACE_AMBIGUOUS,EMPTY_ANSWER,UNSAFE_ANSWER)
 from .inbound_transport import Consumer, MAX_LINE
 from .lark_cli import LarkCLI
 from .messages import send as send_message, inspect as inspect_message
@@ -36,6 +36,8 @@ RESULT='.wa-inbound-result.json'
 MAX_QUERY_FAILURES=10
 LAUNCH_SETTLE_S=600  # A successful label lookup after this treats a missing launch as absent.
 PREFLIGHT_BACKOFF=(2,5,10)
+# Nothing is launched yet. The total exceeds the host's 120-second creation settle time.
+DISPATCH_BACKOFF=(2,10,30,120)
 NOTICES={
     'unsupported_message':'暂不支持这种消息，请改发文字或图片。',
     'oversized_text':'内容超过 8000 字，请精简后再发。',
@@ -1092,9 +1094,29 @@ class Engine:
         if decision['decision']=='answer':return self.final(record,decision['answer'],title='快速回答',note='未查询项目状态 · 未执行操作')
         return record
 
+    def locate(self,record):
+        """Find the day workspace and any existing agent before launch intent exists.
+
+        Failures here cannot have started a task, so a few may be retried. The
+        record waits in the journal instead of blocking other messages.
+        """
+        try:
+            day=self.day_ref(record)
+            return record,day,self.host.lookup(record['id'],str(day.folder),quick=True)
+        except Ambiguous:
+            return self.final(self.save(record,error='day_workspace_ambiguous'),WORKSPACE_AMBIGUOUS,'needs_user'),None,None
+        except (QueryError,NotStarted,Unknown,Busy) as exc:
+            used=record['data'].get('dispatch_retries',0)
+            record=self.save(record,dispatch_error=type(exc).__name__)
+            if used<len(DISPATCH_BACKOFF):
+                return self.save(record,dispatch_retries=used+1,dispatch_retry_at=time.time()+DISPATCH_BACKOFF[used]),None,None
+        except ProtocolError as exc:
+            record=self.save(record,dispatch_error=type(exc).__name__)
+        return self.final(self.save(record,error='deep_task_host_unavailable'),HOST_UNAVAILABLE,'needs_user'),None,None
+
     def dispatch(self,record):
-        day=self.day_ref(record) if self.settings['host']!='none' else None
-        if day is None:
+        if time.time()<record['data'].get('dispatch_retry_at',0):return record
+        if self.settings['host']=='none':
             return self.final(record,'未配置深度任务宿主，无法进一步查询或处理。','needs_user')
         others=[r for r in self.records() if r['id']!=record['id'] and r['data'].get('cwd') and
                 (r['data']['status'] in ACTIVE or r['data'].get('gpt_unresolved'))]
@@ -1108,6 +1130,8 @@ class Engine:
                 record=self.save(record,ack_skipped={'reason':'trusted_group_ack_policy_'+ack_mode,'policy':ack_mode,'at':now()})
         else:
             record=self.reply(record,'ack','收到，正在处理；完成后会回复这条消息。')
+        record,day,matches=self.locate(record)
+        if day is None:return record
         data=record['data'];project=self.store.project(self.settings['project_id'])
         cwd=day.folder
         task=task_dir(day,record['id'])
@@ -1136,7 +1160,6 @@ class Engine:
         record=self.save(record,status='preparing_workspace',cwd=str(cwd),nonce=nonce,request_path=str(request),
                          result_path=str(result),request_hash=digest(payload),authority=authority,
                          task_title=title,task_folder=str(task),day_workspace_id=day.id)
-        matches=self.host.lookup(record['id'],str(cwd))
         if matches:return self.save(record,status='needs_user',error='unexpected_existing_agent_before_launch')
         record=self.save(record,status='gpt_dispatching',gpt_unresolved=True,launch_intent={'key':record['id'],'cwd':str(cwd),'request_hash':digest(payload),'at':now()})
         try:self.store.sync_intent()
@@ -1172,7 +1195,7 @@ class Engine:
         data=record['data']
         if (data['status']!='outcome_unknown' or not data.get('gpt_unresolved') or not data.get('launch_intent')
                 or data.get('agent_id')):return record
-        try:matches=self.host.lookup(record['id'],data['cwd'])
+        try:matches=self.host.lookup(record['id'],data['cwd'],quick=True)
         except QueryError:return record
         if len(matches)==1:return self.save(record,status='needs_user',agent_id=matches[0],launch_reconciled=True)
         if matches or not self.launch_settled(record):return record
@@ -1284,12 +1307,6 @@ class Engine:
         status=data['status']
         if status=='received':
             record=self.acknowledge(record)
-        if status in ('received','notice_pending') and self.settings['host']!='none':
-            try:
-                self.day_ref(record)
-            except Exception as exc:
-                # The local ledger and quick/guest delivery do not depend on host availability.
-                record=self.save(record,day_error=type(exc).__name__)
         if status=='notice_pending':return self.notice(record)
         if status=='received':
             record=self.sources(record)
