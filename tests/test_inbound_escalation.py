@@ -345,7 +345,11 @@ class Forwarding(unittest.TestCase):
             decision=done['data']['escalation']
             self.assertEqual(decision['items'],list('一二三四五'))
             self.assertEqual(decision.get('omitted'),2)
-            exported=next(history.glob('*'+done['id'][8:16]+'.txt')).read_text()
+            path=next(history.glob('*/*'+done['id'][8:16]+'.md'))
+            exported=path.read_text()
+            self.assertEqual(exported.splitlines().count('另有 2 项未列出。'),1)
+            self.engine.ledger.rebuild(apply=True)
+            self.assertEqual(path.read_text(),exported)
             for content in (self.replies[-2][2],self.replies[-1][2],exported):
                 self.assertIn('另有 2 项未列出',content)
                 self.assertNotIn('6. 六',content)

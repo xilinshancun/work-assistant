@@ -63,7 +63,13 @@ class LedgerTests(unittest.TestCase):
         r = self.accept()
         _, path = self.row(r)
         previous = path.read_bytes()
-        with patch.object(inbound_ledger.os, 'replace', side_effect=OSError):
+        # Draft replies also use atomic replacement before the final freeze.
+        replace = inbound_ledger.os.replace
+        def fail_markdown(source, target):
+            if Path(target) == path:
+                raise OSError('synthetic ledger failure')
+            return replace(source, target)
+        with patch.object(inbound_ledger.os, 'replace', side_effect=fail_markdown):
             done = self.engine.final(r, '完成')
         self.assertEqual(done['data']['history_error'], 'OSError')
         self.assertEqual(done['data']['status'], 'completed')

@@ -173,6 +173,32 @@ class Delivery(unittest.TestCase):
             other.close()
         return r
 
+    def check_ledger_rebuild(self, record, status):
+        before = self.store.get(record['id'])
+        attempts = len(self.attempts)
+        index, = self.history.glob('*/index.json')
+        for rebuild in (False, True):
+            if rebuild:
+                self.new_engine().ledger.rebuild(apply=True)
+            row, = json.loads(index.read_text())
+            self.assertEqual((row['id'], row['status']), (record['id'], status))
+            text = (index.parent/row['file']).read_text()
+            self.assertIn(status, text.splitlines()[0])
+            self.assertIn('正文', text)
+            self.assertEqual('回复未发出' in text, status == '未完成')
+        self.assertEqual(self.store.get(record['id']), before)
+        self.assertEqual(len(self.attempts), attempts)
+
+    def test_rebuild_during_owner_dm_retry_keeps_group_result(self):
+        self.http.dm_failures = 1
+        waiting = self.answer(ANSWER)
+        self.assertEqual(waiting['data']['status'], 'finalizing')
+        self.check_ledger_rebuild(waiting, '已回复')
+        done = self.resume(waiting, 2)
+        self.check_ledger_rebuild(done, '已回复')
+        self.assertIn('已私信', next(self.history.glob('*/*.md')).read_text())
+        self.assertEqual(len(self.http.posts()), 2)
+
     def test_restart_bot_intent_without_action(self):
         r = self.interrupt_send('absent')
         done = self.resume(self.restart(r),2)
@@ -256,8 +282,10 @@ class Delivery(unittest.TestCase):
         with self.store.inspection_lock([lock]):
             waiting = self.restart(r)
             for delay in (2,5,10):
+                self.check_ledger_rebuild(waiting, '处理中')
                 waiting = self.resume(waiting,delay)
         self.assertEqual(waiting['data']['status'],'final_unknown')
+        self.check_ledger_rebuild(waiting, '结果待确认')
         self.assertEqual(len(self.attempts),1)
         self.assertEqual(self.http.posts(),[])
 
@@ -325,13 +353,16 @@ class Delivery(unittest.TestCase):
         self.assertEqual(r['data']['status'],'final_failed')
         self.assertEqual(self.http.posts(),[])
         self.assertEqual(self.attempts,[self.attempts[0]]*4)
-        self.assertIn('回复未发出', next(self.history.glob('*/*.md')).read_text())
+        self.check_ledger_rebuild(r, '未完成')
 
     def test_ambiguous_post_after_preflight_retry_never_replayed(self):
         self.http.source_failures = 1
         self.http.send_error = AmbiguousError('uncertain')
-        r = self.resume(self.answer(),2)
+        waiting = self.answer()
+        self.check_ledger_rebuild(waiting, '处理中')
+        r = self.resume(waiting,2)
         self.assertEqual(self.new_engine().advance(r)['data']['status'],'final_unknown')
+        self.check_ledger_rebuild(r, '结果待确认')
         self.assertEqual(len(self.http.posts()),1)
 
     def test_dm_failed_journal_survives_missing_inbound_receipt(self):
