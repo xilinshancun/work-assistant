@@ -42,24 +42,27 @@ class LedgerTests(unittest.TestCase):
                 ('本人', {}), ('本人', ext.GROUP),
                 ('群成员', dict(ext.GROUP, sender_id='ou_guest')),
                 ('机器人', dict(ext.GROUP, sender_id='ou_robot', sender_type='bot'))]):
-            r = self.accept(message_id='om_item'+str(i), content='说明 / 计划 ou_private',
+            r = self.accept(message_id='om_item'+str(i), content='说明 / 计划 ou_'+'0a1b'*8+' ou_id',
                             thread_id='omt_topic', root_id='om_root', **args)
             row, path = self.row(r)
             self.assertEqual(row['asker_class'], role)
             self.assertEqual(row['status'], '处理中')
             self.assertEqual(row['topic_key'], digest('omt_topic'))
             self.assertIn('示例组 · 话题' if i else '私聊 · 私聊', path.name)
-            raw = '引文 om_hidden'.encode()
+            raw = ('引文 om_x100b'+'0a1b'*7).encode()
             (self.store.root/'inbound'/r['id']/'root_id.txt').write_bytes(raw)
             r = self.engine.save(r, context_sources={'root_id':digest(raw)})
             self.reply_status = 'outcome_unknown' if i == 3 else 'completed'
-            self.engine.final(r, '说明 oc_hidden')
+            self.engine.final(r, '说明 oc_'+'0a1b'*8+'，on_message 和 on_call_end 读取 om_id、oc_name')
             row, path = self.row(r)
             self.assertEqual(row['status'], '结果待确认' if i == 3 else '已回复')
             content = path.read_text()
             self.assertIn('引文', content)
             self.assertIn('## 回复\n\n说明', content)
-            self.assertNotRegex(content + dumps(row), r'(?:ou|oc|omt?)_[a-z]+')
+            self.assertIn('on_message 和 on_call_end 读取 om_id、oc_name', content)
+            self.assertIn('ou_id', content)
+            self.assertNotIn('0a1b', content + dumps(row))
+            self.assertNotIn(r['data']['event']['message_id'], content + dumps(row))
         self.assertEqual(len(list(path.parent.glob('*.md'))), 4)
 
     def test_atomic_failure_never_blocks_delivery(self):

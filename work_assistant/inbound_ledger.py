@@ -10,7 +10,7 @@ from .hosts.base import ProtocolError, private_write
 from .inbound_guest import FAILURES
 from .inbound_transport import MAX_LINE
 from .message_cards import parse_card
-from .util import digest, dumps, strict_json
+from .util import FEISHU_ID, digest, dumps, strict_json
 
 
 # The engine sends these texts when a run produced nothing to deliver.
@@ -34,7 +34,7 @@ TERMINAL = {'completed', 'final_unknown', 'final_failed', 'needs_user', 'resolve
 
 def clean(text):
     text = re.sub(r'<at\b[^>]*>.*?</at>', '', text, flags=re.I | re.S)
-    return re.sub(r'(?<![A-Za-z0-9])(?:ou|oc|omt?|on)_[a-zA-Z0-9_-]+', '[已隐藏]', text)
+    return FEISHU_ID.sub('[已隐藏]', text)
 
 
 def short(text, limit=28):
