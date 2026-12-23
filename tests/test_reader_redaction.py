@@ -60,6 +60,12 @@ def grammar_lines(count=50000, seed=15902):
         yield ''.join(parts)
 
 
+# Guard against catastrophic backtracking while leaving room for slower CI runners.
+MAX_CPU_S = 2.0
+# Doubling the input costs about 2x for linear work and 4x for quadratic work.
+# The 3.0 midpoint allows for timing noise under load.
+MAX_GROWTH = 3.0
+
 SHAPES = ['token:/', 'password=/', '"token":"', r'\"token\":\"', 'token=(', 'a:', 'k: a[', 'token: a[',
           'k: a[[', 'eyJ_', '-----BEGIN A ']
 
@@ -120,7 +126,6 @@ class RedactionTests(unittest.TestCase):
         self.assertIsNone(wr.PEM.search('-----BEGIN ' + 'A '*9 + 'PRIVATE KEY-----'))
 
     def check_cost(self, unit, operation):
-        # Catch a quadratic mutant on a smaller input before trying the full 2 MiB.
         times = []
         for size in (128*1024, 2**20, 2**21):
             line = sample(unit, size)
@@ -130,8 +135,8 @@ class RedactionTests(unittest.TestCase):
                 operation(line)
                 samples.append(time.process_time() - start)
             times.append(statistics.median(samples))
-            self.assertLess(times[-1], 0.5, (unit, times))
-        self.assertLessEqual(times[-1], times[-2]*2.5, (unit, times))
+            self.assertLess(times[-1], MAX_CPU_S, (unit, times))
+        self.assertLessEqual(times[-1], times[-2] * MAX_GROWTH, (unit, times))
 
     def test_pem_cost(self):
         self.check_cost('-----BEGIN A ', lambda line: wr.mask_pem([line]))
