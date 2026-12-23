@@ -114,3 +114,13 @@ test("topic order follows newest message and each topic is newest first", () => 
   ]
   assert.deepEqual(topics(rows), [[rows[2], rows[0]], [rows[1]]])
 })
+
+test("every ledger status is accepted and unknown ones are rejected", async t => {
+  const f = await fixture(t)
+  for (const status of ["处理中", "已回复", "未答出", "结果待确认", "未完成"]) {
+    await fs.writeFile(f.index, JSON.stringify([{ ...f.row, status }]))
+    assert.equal((await f.list())[0].status, status)
+  }
+  await fs.writeFile(f.index, JSON.stringify([{ ...f.row, status: "其他" }]))
+  await assert.rejects(f.list())
+})

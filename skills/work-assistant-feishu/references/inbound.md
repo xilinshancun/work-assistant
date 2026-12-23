@@ -13,7 +13,7 @@ python3 -m work_assistant.inbound inspect "$EVENT_ID" --config "$WA_CONFIG"
 
 查找问答时，按消息在 `inbound.timezone` 的日期，从「YYYY-MM-DD · 群聊记录」工作区的 Files 打开 Markdown。访客问答和本人私聊也在当天目录，只有本人深度任务另有 agent 标签页。以文件头的送达状态为准，结果待确认时不要重发。
 
-部署时如需更改 `group_history_dir`，在同一次重启中完成。停监听后可用 `python3 -m work_assistant.inbound ledger rebuild --config "$WA_CONFIG" --day YYYY-MM-DD` 预览。用户确认重建后加 `--apply`，旧导出移入 `_legacy/`。
+部署时如需更改 `group_history_dir`，在同一次重启中完成。停监听后可用 `python3 -m work_assistant.inbound ledger rebuild --config "$WA_CONFIG" --day YYYY-MM-DD` 预览。用户确认重建后加 `--apply`。已写入日期目录的记录，其旧导出移入 `_legacy/`；其余旧导出留在原处，数量见结果中的 `kept`。
 
 用户要求启动监听且已完成配置时，运行 `python3 -m work_assistant.inbound run --config "$WA_CONFIG"`。复用同一实例与状态目录。仅在前台监听停止后执行 `inspect`。入站答复不授予对外投递日报的权限。
 

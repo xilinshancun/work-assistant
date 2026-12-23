@@ -16,7 +16,7 @@ export const rowSchema = z.object({
   place: z.string(),
   topic_key: z.string().regex(/^[a-f0-9]{64}$/),
   asker_class: z.enum(["本人", "群成员", "机器人"]),
-  status: z.enum(["处理中", "已回复", "结果待确认", "未完成"]),
+  status: z.enum(["处理中", "已回复", "未答出", "结果待确认", "未完成"]),
   title: z.string(),
   deep_task: z.object({ id: z.string(), title: z.string() }).nullable(),
   escalation: z.string().nullable(),

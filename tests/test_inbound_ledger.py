@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import test_inbound as base
 import test_inbound_extended as ext
-from work_assistant import inbound, inbound_ledger
+from work_assistant import inbound, inbound_guest, inbound_ledger
 from work_assistant.hosts.base import TaskRef, Unknown, ProtocolError, NotStarted
 from work_assistant.hosts.paseo import Paseo, PaseoHost, Worktrees
 from work_assistant.process import ProcessResult
@@ -21,6 +21,7 @@ class LedgerTests(unittest.TestCase):
     setUpBase = base.InboundTests.setUp
     new_engine = base.InboundTests.new_engine
     accept = base.InboundTests.accept
+    deep = base.InboundTests.deep
 
     def row(self, record):
         folder = self.engine.ledger.root / record['data']['ledger']['local'][:10]
@@ -81,7 +82,7 @@ class LedgerTests(unittest.TestCase):
         r = self.engine.final(self.accept(), '完整回复')
         row, path = self.row(r)
         day = path.parent.name
-        old = path.parent.parent / (day+' 10-00-00 · 群聊 · 问题 · 01234567.txt')
+        old = path.parent.parent / (day+' 10-00-00 · 群聊 · 问题 · '+r['id'][8:16]+'.txt')
         old.write_text('legacy')
         other = old.parent / 'notes.txt'
         other.write_text('untouched')
@@ -106,6 +107,124 @@ class LedgerTests(unittest.TestCase):
         self.assertIn('已回复', path.read_text())
         self.assertEqual(len(self.replies), 1)
         self.assertFalse(self.paseo.workspaces)
+
+    def legacy(self, i, status, event=(), answer=None, source=True, **extra):
+        """A record as written before accepted_at, sender_class and frozen ledger names."""
+        key = inbound.ident(self.options['expected_app_id'], 'om_old'+str(i))
+        folder = self.store.root/'inbound'/key
+        folder.mkdir(mode=0o700, parents=True)
+        fields = dict(dict(message_id='om_old'+str(i), create_time='1780315200000', chat_id='oc_fixture', chat_type='group',
+                      sender_id='ou_owner', sender_type='user', message_type='text'), **dict(event))
+        data = dict(schema='wa.inbound.event.v1', app_id=self.options['expected_app_id'], status=status, reason=None,
+                    event={k:v for k, v in fields.items() if v is not None}, **extra)
+        if source:
+            (folder/'user.txt').write_text('旧问题')
+            data.update(source_artifact=str(folder/'user.txt'), text_hash=digest('旧问题'.encode()))
+        if answer:
+            (folder/'final.txt').write_text(answer)
+            data.update(final_text_hash=digest(answer.encode()),
+                        final_receipt=dict(status='completed', verification_status='verified'))
+        return self.store.record(inbound.KIND, data, ident=key)
+
+    def export(self, key, day='2026-06-01'):
+        root = self.engine.ledger.root
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = root/(day+' 12-00-00 · 示例组 · 旧问题 · '+key+'.txt')
+        path.write_text('旧导出')
+        return path
+
+    def test_rebuild_includes_records_without_acceptance_fields(self):
+        self.options['timezone'] = 'UTC'
+        self.engine = self.new_engine()
+        rows = [(self.legacy(0,'completed',answer='旧答复',agent_id='agent_old'), '已回复'),
+                (self.legacy(1,'final_unknown',agent_id='agent_unknown'), '结果待确认'),
+                (self.legacy(2,'needs_user',answer='请补充范围',result_hash='a'*64), '已回复'),
+                (self.legacy(3,'needs_user',source=False), '未完成'),
+                (self.legacy(4,'received'), '处理中'),
+                (self.legacy(5,'ignored',answer='旧答复'), '已回复'),
+                (self.legacy(6,'ignored'), '未完成'),
+                (self.legacy(7,'completed',dict(chat_id=None,chat_type=None,message_id=None,sender_id=None,
+                                                sender_type=None,message_type=None),answer='旧答复'), '已回复')]
+        self.legacy(8,'ignored',source=False)
+        self.legacy(9,'received',source=False)
+        days = {'2026-06-01':len(rows)}
+        self.assertEqual(self.engine.ledger.rebuild()['days'], days)
+        self.assertEqual(self.engine.ledger.rebuild(apply=True)['days'], days)
+        folder = self.engine.ledger.root/'2026-06-01'
+        index = {r['id']:r for r in json.loads((folder/'index.json').read_text())}
+        self.assertEqual({r['id']:status for r, status in rows}, {k:r['status'] for k, r in index.items()})
+        for row in index.values():
+            self.assertEqual((row['asker_class'],row['time']), ('本人','12:00:00'))
+            self.assertTrue((folder/row['file']).is_file())
+        self.assertEqual(index[rows[0][0]['id']]['deep_task']['id'], 'agent_old')
+        self.assertIn('旧答复', (folder/index[rows[0][0]['id']]['file']).read_text())
+
+    def test_rebuild_dates_a_record_without_event_time_from_its_creation(self):
+        self.options['timezone'] = 'UTC'
+        self.engine = self.new_engine()
+        self.legacy(0,'completed',dict(create_time=None),answer='旧答复',created='2026-05-02T03:04:05+00:00')
+        self.assertEqual(self.engine.ledger.rebuild(apply=True)['days'], {'2026-05-02':1})
+
+    def test_rebuild_moves_only_exports_written_in_this_run(self):
+        self.options['timezone'] = 'UTC'
+        self.engine = self.new_engine()
+        written = self.export(self.legacy(0,'completed',answer='旧答复')['id'][8:16])
+        kept = [self.export(self.legacy(1,'ignored',source=False)['id'][8:16]), self.export('0'*8),
+                self.export(self.legacy(2,'completed',dict(create_time='1780401600000'),answer='旧答复')['id'][8:16])]
+        for apply in (False, True):
+            result = self.engine.ledger.rebuild('2026-06-01',apply)
+            self.assertEqual((result['days'],result['legacy'],result['kept']), ({'2026-06-01':1},1,3))
+            self.assertEqual(written.exists(), not apply)
+            self.assertTrue(all(p.read_text() == '旧导出' for p in kept))
+        self.assertEqual((written.parent/'_legacy'/written.name).read_text(), '旧导出')
+        self.assertEqual(self.engine.ledger.rebuild(apply=True)['kept'], 2)
+
+    def check_status(self, record, status):
+        for rebuild in (False, True):
+            if rebuild:
+                self.engine.ledger.rebuild(apply=True)
+            row, path = self.row(record)
+            self.assertEqual(row['status'], status)
+            self.assertIn(' · '+status, path.read_text().splitlines()[0])
+
+    def test_delivered_guest_failure_is_not_an_answer(self):
+        for i, (category, (_, text)) in enumerate(inbound_guest.FAILURES.items()):
+            for sender in ('user','bot'):
+                with self.subTest(category=category, sender=sender):
+                    r = self.accept(**ext.GROUP, message_id='om_'+sender+str(i), sender_id='ou_guest'+str(i),
+                                    sender_type=sender)
+                    done = self.engine.final(self.engine.save(r,guest_failure=category), text, 'needs_user')
+                    self.assertEqual(done['data']['final_receipt']['verification_status'], 'verified')
+                    self.check_status(done, '未答出')
+        done = self.engine.final(self.accept(**ext.GROUP, message_id='om_empty', sender_id='ou_guest'), ' ')
+        self.check_status(done, '未答出')
+
+    def test_delivered_owner_failure_is_not_an_answer(self):
+        for i, place in enumerate(({}, ext.GROUP)):
+            r = self.deep(message_id='om_error'+str(i), **place)
+            self.engine.save(r, gpt_unresolved=False)
+            done = self.engine.processing_error(self.store.get(r['id']), ValueError('synthetic'))
+            self.check_status(done, '未答出')
+            for state in ('needs_user','terminal'):
+                with self.subTest(place=i, state=state):
+                    self.paseo.matches = []
+                    r = self.deep(message_id='om_'+state+str(i), **place)
+                    self.paseo.state = state
+                    if state == 'terminal':
+                        Path(r['data']['result_path']).unlink(missing_ok=True)
+                    done = self.engine.poll(r)
+                    self.engine.save(done, gpt_unresolved=False)
+                    self.assertEqual(done['data']['completion_status'], 'needs_user')
+                    self.check_status(done, '未答出')
+
+    def test_real_answers_and_unverified_failures_keep_their_status(self):
+        # A diagnostic flag alone cannot relabel an answer that was already frozen.
+        for i, extra in enumerate((dict(result_hash='a'*64), dict(diagnostic_final=True))):
+            r = self.engine.save(self.accept(**ext.GROUP, message_id='om_real'+str(i)), **extra)
+            self.check_status(self.engine.final(r, '示例答复，仍需确认。', 'needs_user'), '已回复')
+        self.reply_status = 'outcome_unknown'
+        r = self.accept(**ext.GROUP, message_id='om_unverified')
+        self.check_status(self.engine.final(r, inbound.GROUP_FAILURE, 'needs_user'), '结果待确认')
 
     def test_none_keeps_quick_and_limited_answers_and_hash_boundaries(self):
         original = inbound.settings_hash(self.engine.settings)

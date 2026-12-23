@@ -7,9 +7,25 @@ import re
 
 from . import inbound_escalation as escalation
 from .hosts.base import ProtocolError, private_write
+from .inbound_guest import FAILURES
 from .inbound_transport import MAX_LINE
 from .message_cards import parse_card
 from .util import digest, dumps, strict_json
+
+
+# The engine sends these texts when a run produced nothing to deliver.
+GROUP_FAILURE = '深度处理未完成，详情见本地记录。'
+AGENT_STOPPED = '深度处理未正常结束，请查看 agent {}。'
+RESULT_MISSING = '深度处理已结束，但没有可读且可核对的结果；请查看 agent {}。'
+PROCESSING_FAILED = '处理遇到问题，请检查本地记录 {}；未重新派发或重发操作。'
+EMPTY_ANSWER = '未取得可显示的回答。'
+UNSAFE_ANSWER = '回答包含无法展示的内容，已省略。'
+# Older records keep the wording that was delivered at the time.
+FAILURE_NOTICE = re.compile('|'.join(re.escape(text).replace(re.escape('{}'), r'\S+') for text in (
+    GROUP_FAILURE, AGENT_STOPPED, RESULT_MISSING, PROCESSING_FAILED, EMPTY_ANSWER, UNSAFE_ANSWER,
+    '未取得可用的只读分析结果，请联系管理员检查。', '处理超时，请缩小问题范围后再试',
+    *(text for _, text in FAILURES.values()))))
+TERMINAL = {'completed', 'final_unknown', 'final_failed', 'needs_user', 'resolved_absent'}
 
 
 def clean(text):
@@ -21,7 +37,14 @@ def short(text, limit=28):
     return ' '.join(re.sub(r'[^\w +？?!，。.-]', ' ', clean(text)).split())[:limit]
 
 
-def delivery(data):
+def unanswered(data, answer):
+    """A diagnostic flag alone is not enough: a frozen real answer may still go out."""
+    if answer is None:
+        return bool(data.get('guest_failure') or data.get('diagnostic_final'))
+    return bool(data.get('guest_failure') or FAILURE_NOTICE.fullmatch(answer.strip()))
+
+
+def delivery(data, answer=None):
     """Map journal state, including unresolved and proven-unsent outcomes, in one place."""
     status = data.get('group_delivery_result') or data['status']
     if status == 'final_failed':
@@ -30,8 +53,8 @@ def delivery(data):
         return '结果待确认', '## 回复'
     receipt = data.get('final_receipt') or data.get('notice_receipt') or {}
     if receipt.get('status') == 'completed' and receipt.get('verification_status') == 'verified':
-        return '已回复', '## 回复'
-    if status in ('needs_user', 'resolved_absent', 'completed'):
+        return '未答出' if unanswered(data, answer) else '已回复', '## 回复'
+    if status in TERMINAL or status == 'ignored':
         return '未完成', '## 回复'
     return '处理中', '## 回复'
 
@@ -52,14 +75,20 @@ class Ledger:
         self.root = Path(engine.settings.get('group_history_dir', engine.store.root / 'inbound-history'))
 
     def accepts(self, data):
-        return (data.get('app_id') == self.engine.settings['expected_app_id']
-                and data.get('accepted_at') is not None and data['status'] != 'ignored'
-                and (data['event']['chat_type'] == 'group' or data.get('sender_class', 'owner') == 'owner'))
+        if data.get('accepted_at') is not None:
+            accepted = data['status'] != 'ignored'
+        else:
+            # Older records lack the timestamp. Only accepted messages stored
+            # their source text or reached a terminal state.
+            accepted = bool(data.get('source_artifact')) or data['status'] in TERMINAL
+        return (accepted and data.get('app_id') == self.engine.settings['expected_app_id']
+                and (data['event'].get('chat_type') == 'group' or data.get('sender_class', 'owner') == 'owner'))
 
     def describe(self, event):
         local = self.engine.event_time(event)
-        dm = event['chat_type'] == 'p2p'
-        group = '私聊' if dm else short(self.engine._group_title(event).partition(' · ')[2], 24) or '群聊'
+        dm = event.get('chat_type') == 'p2p'
+        title = self.engine._group_title(event) if event.get('chat_id') and not dm else ''
+        group = '私聊' if dm else short(title.partition(' · ')[2], 24) or '群聊'
         kind = '私聊' if dm else '话题' if event.get('thread_id') else '群聊'
         return dict(local=local.isoformat(), group=group, kind=kind)
 
@@ -69,7 +98,11 @@ class Ledger:
             question = self.engine._text(record)
         except (KeyError, OSError, ValueError):
             question = ''
-        return dict(data.get('ledger') or self.describe(data['event']), title=short(question) or '消息')
+        event = data['event']
+        if not event.get('create_time'):
+            stamp = datetime.fromisoformat(data.get('created') or record['created']).timestamp()
+            event = dict(event, create_time=str(int(stamp * 1000)))
+        return dict(data.get('ledger') or self.describe(event), title=short(question) or '消息')
 
     def folder(self, info):
         day = datetime.fromisoformat(info['local']).date().isoformat()
@@ -109,8 +142,12 @@ class Ledger:
         group, kind, title = info['group'], info['kind'], info['title']
         place = group if kind == '私聊' else group + ' · ' + kind
         asker = {'owner':'本人', 'guest_user':'群成员', 'guest_bot':'机器人'}[data.get('sender_class', 'owner')]
-        status, heading = delivery(data)
-        topic = event.get('thread_id') or event.get('root_id') or event['message_id']
+        try:
+            answer = self._answer(record)
+        except (KeyError, ValueError, OSError, StopIteration):
+            answer = None
+        status, heading = delivery(data, answer)
+        topic = event.get('thread_id') or event.get('root_id') or event.get('message_id') or record['id']
         filename = f"{local:%H-%M-%S} · {group} · {kind} · {title} · {record['id'][8:16]}.md"
         row = dict(id=record['id'], file=filename, time=local.strftime('%H:%M:%S'), place=place,
                    topic_key=digest(topic), asker_class=asker, status=status, title=title,
@@ -122,7 +159,8 @@ class Ledger:
         try:
             question = self.engine._text(record) if data.get('source_artifact') else '（没有可显示的原文）'
             context = self.engine.context_block(record)
-            answer = self._answer(record)
+            if answer is None:
+                raise ProtocolError('invalid final artifact')
             body.extend(['## 提问', question or '（图片）'])
             if context:
                 lines = context.splitlines()[1:-1]
@@ -181,6 +219,9 @@ class Ledger:
         old = [p for p in self.root.glob('*.txt') if not p.is_symlink() and p.is_file()
                and re.fullmatch(r'\d{4}-\d\d-\d\d \d\d-\d\d-\d\d · .* · [a-f0-9]{8}\.txt', p.name)
                and (not day or p.name.startswith(day + ' '))]
+        # An export without a regenerated record may be the only copy of its exchange.
+        written = {record['id'][8:16] for records in groups.values() for record, _ in records}
+        replaced = [p for p in old if p.stem[-8:] in written]
         if apply:
             for records in groups.values():
                 rows = []
@@ -192,7 +233,7 @@ class Ledger:
                     atomic(folder / row['file'], body)
                     rows.append(row)
                 self._index(folder, rows)
-            for path in old:
+            for path in replaced:
                 legacy = self.root / '_legacy'
                 private_dir(legacy)
                 dest = legacy / path.name
@@ -200,4 +241,5 @@ class Ledger:
                 if dest.exists() or dest.is_symlink():
                     raise ProtocolError('legacy backup exists')
                 path.rename(dest)
-        return dict(applied=apply, days={d:len(v) for d,v in groups.items()}, legacy=len(old))
+        return dict(applied=apply, days={d:len(v) for d,v in groups.items()},
+                    legacy=len(replaced), kept=len(old) - len(replaced))

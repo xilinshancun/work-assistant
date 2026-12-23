@@ -17,7 +17,8 @@ from .config import load, resolve_path
 from .executors import Providers
 from . import hosts
 from .hosts.base import ProtocolError, QueryError, NotStarted, TaskRef, private_write, read_result, task_dir
-from .inbound_ledger import Ledger
+from .inbound_ledger import (Ledger,GROUP_FAILURE,AGENT_STOPPED,RESULT_MISSING,PROCESSING_FAILED,
+                             EMPTY_ANSWER,UNSAFE_ANSWER)
 from .inbound_transport import Consumer, MAX_LINE
 from .lark_cli import LarkCLI
 from .messages import send as send_message, inspect as inspect_message
@@ -39,7 +40,6 @@ NOTICES={
     'oversized_text':'内容超过 8000 字，请精简后再发。',
     'empty_text':'请在 @ 我的同一条消息里写上问题。',
 }
-GROUP_FAILURE='深度处理未完成，详情见本地记录。'
 
 
 def elapsed_text(seconds):
@@ -717,7 +717,7 @@ class Engine:
         try:
             _reply_bytes(render(body,cut),'text')
         except ValueError:
-            body,cut='回答包含无法展示的内容，已省略。',False
+            body,cut=UNSAFE_ANSWER,False
         # History reads only the answer from the hashed artifact, without
         # generated mention tokens or a second copy of the decision list.
         plan['bot_body_range']=[len(prefix),len(prefix)+len(body)]
@@ -757,7 +757,7 @@ class Engine:
                 if changed==text:break
                 text=changed
             text=re.sub('<at','＜at',text,flags=re.I)
-        if not text.strip():text='未取得可显示的回答。'
+        if not text.strip():text=EMPTY_ANSWER
         if data.get('image_errors'):
             note=' · '.join(p for p in (note,'部分图片未能读取') if p)
             if not title:title='工作助理'
@@ -776,7 +776,7 @@ class Engine:
             except ValueError:
                 if guest:
                     truncated=False
-                    text=self.card(title,original_note,'回答包含无法展示的内容，已省略。',card_mode,mention,tail)
+                    text=self.card(title,original_note,UNSAFE_ANSWER,card_mode,mention,tail)
                     msg_type='interactive'
                 elif card_mode:raise
                 else:
@@ -1174,7 +1174,7 @@ class Engine:
         record=self.save(record,agent_observation=view)
         if view['state']=='running':return record
         if view['state']=='needs_user':
-            return self.final(record,GROUP_FAILURE if data['event']['chat_type']=='group' else '深度处理未正常结束，请查看 agent '+data['agent_id']+'。','needs_user')
+            return self.final(record,GROUP_FAILURE if data['event']['chat_type']=='group' else AGENT_STOPPED.format(data['agent_id']),'needs_user')
         record=self.save(record,gpt_unresolved=False)
         try:
             value,hash_value=read_result(data['result_path'],record['id'],data['nonce'])
@@ -1184,7 +1184,7 @@ class Engine:
             else:
                 edits=self.worktrees.changes(data['cwd'],data['head'],data['result_path'])
         except (ValueError,OSError,UnicodeError):
-            return self.final(record,GROUP_FAILURE if data['event']['chat_type']=='group' else '深度处理已结束，但没有可读且可核对的结果；请查看 agent '+data['agent_id']+'。','needs_user')
+            return self.final(record,GROUP_FAILURE if data['event']['chat_type']=='group' else RESULT_MISSING.format(data['agent_id']),'needs_user')
         record=self.save(record,status='gpt_done',result_hash=hash_value,unapplied_change_hashes=edits)
         status='completed' if value['outcome']=='answered' and not edits else 'needs_user'
         note='深度处理已结束 · 未应用改动' if status=='completed' else '需要进一步确认 · 未应用改动'
@@ -1341,7 +1341,7 @@ class Engine:
         record=self.save(record,diagnostic_final=True)
         if data.get('sender_class','owner')!='owner':
             return self.final(record,inbound_guest.FAILURES['generic'][1],status)
-        return self.final(record,GROUP_FAILURE if data['event']['chat_type']=='group' else '处理遇到问题，请检查本地记录 '+record['id']+'；未重新派发或重发操作。',status)
+        return self.final(record,GROUP_FAILURE if data['event']['chat_type']=='group' else PROCESSING_FAILED.format(record['id']),status)
 
     def cleanup_guest(self,record,reason=None):
         data=record['data']

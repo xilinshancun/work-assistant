@@ -365,7 +365,7 @@ class Forwarding(unittest.TestCase):
             self.assertEqual(done['data']['escalation_parse'],'all_hidden')
             self.assertEqual(len(self.replies),2*i+2)
             self.assertEqual(self.replies[-1][1],'ou_owner')
-            exported=next(history.glob('*'+done['id'][8:16]+'.txt')).read_text()
+            exported=next(history.glob('*/*'+done['id'][8:16]+'.md')).read_text()
             for content in (self.replies[-2][2],self.replies[-1][2],exported,dumps(done['data'])):
                 self.assertNotIn('/tmp/item',content)
             for content in (self.replies[-2][2],self.replies[-1][2],exported):

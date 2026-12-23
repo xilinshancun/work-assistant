@@ -296,15 +296,20 @@ Day directories use mode 0700. Generated Markdown and `index.json` use 0600.
 Treat both as private, replaceable views. Filenames and agent titles include
 a shortened question. The ledger omits Feishu IDs and generated mentions.
 It shows the frozen reply body even when delivery is uncertain. Check the
-header for 处理中 (pending), 已回复 (verified), 结果待确认 (unknown) or
-未完成 (incomplete). A proven unsent draft carries the label 回复未发出.
+header for 处理中 (pending), 已回复 (verified answer), 未答出 (verified, but
+the reply only reports that the run failed), 结果待确认 (unknown) or
+未完成 (incomplete). An answer that asks the owner to confirm something counts
+as 已回复. A proven unsent draft carries the label 回复未发出.
 A separate line tracks the owner DM for decision items.
 A projection failure records `history_error` without resending the reply.
 
 **Migration.** Make any change to `group_history_dir` in the same restart as
 this deployment. Older hashes included the directory. Resolve older in-flight
 work under its original settings first. With the listener stopped, preview
-the rebuild and check the day and archive counts before applying it.
+the rebuild and check the counts before applying it: `days` for records per
+day, `legacy` for exports to archive and `kept` for exports to leave in place.
+If you use the Paseo plugin, reload it before restarting the listener. The
+earlier plugin cannot open a day that contains 未答出.
 
 ```sh
 python3 -m work_assistant.inbound ledger rebuild --day 2026-06-01 --config config.local.json
@@ -312,8 +317,11 @@ python3 -m work_assistant.inbound ledger rebuild --day 2026-06-01 --apply --conf
 ```
 
 Omit `--day` for all dates. Rebuild reads the local journal and private
-artifacts. A missing artifact leaves a status summary. After regeneration,
-matching old text exports in the configured root move into `_legacy/`.
+artifacts. A missing artifact leaves a status summary. Records written before
+acceptance times existed are included when they have a stored question or a
+final status. After regeneration, an old text export in the configured root
+moves into `_legacy/` only if this run wrote its record to a day folder.
+Exports without such a record stay where they are.
 Keep the original journal. Rebuild neither sends messages nor creates
 workspaces. Open a rebuilt folder manually for a historical date.
 
