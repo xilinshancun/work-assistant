@@ -168,12 +168,29 @@ def _find(store, ident):
     return record
 
 
+def _write_cause(exc):
+    """Use only local exception names and the CLI adapter's allowlisted fields."""
+    name = type(exc).__name__
+    cause = {"exception": name if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name) else "Exception"}
+    if isinstance(exc, (APIError, AmbiguousError)):
+        from .lark_cli import error_labels
+        cause.update(error_labels(getattr(exc, "cli_error", None)))
+        if getattr(exc, "cli_unparsed", False) is True:
+            cause["envelope"] = "unparsed"
+        process = getattr(exc, "cli_process", None)
+        if type(process) is str and process in ("killed", "truncated", "invalid_utf8"):
+            cause["process"] = process
+    return cause
+
+
 def _receipt(record, no_op=False):
     data = record["data"]
     fields = ("request_id", "status", "verification_status", "uuid", "receive_id_type", "receive_id",
               "text_sha256", "target_sha256", "expected_sender_app_id", "message_id", "chat_id",
               "send_acknowledged", "checks", "error", "verified_at", "resolution", "msg_type", "verification_scope",
               "operation", "update_parent", "superseded_by", "pending", "expected_sender_user_open_id") + REPLY_FIELDS
+    if "cause" in data:
+        fields += ("cause",)
     return dict({key: data.get(key) for key in fields}, identity=data.get("identity", "bot"), action_id=record["id"], no_op=no_op)
 
 
@@ -521,7 +538,7 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
             # The shared adapter's APIError has no structured guarantee of absence.
             # Every failure after POST intent is unknown, regardless of error text.
             record = _save(store, record, status="outcome_unknown", verification_status="unresolved",
-                           error="send_outcome_unknown; never automatically resend")
+                           error="send_outcome_unknown; never automatically resend", cause=_write_cause(exc))
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             return _receipt(record)
@@ -664,7 +681,8 @@ def update_card(store, settings, action_id, request_id, card_file, confirm=False
                            status="verification_pending", verification_status="verification_pending")
         except BaseException as exc:
             record = _save(store, record, status="outcome_unknown", verification_status="unresolved",
-                           error="update_outcome_unknown; inspect only; never automatically repeat PATCH")
+                           error="update_outcome_unknown; inspect only; never automatically repeat PATCH",
+                           cause=_write_cause(exc))
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             return _receipt(record)

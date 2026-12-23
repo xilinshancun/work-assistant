@@ -208,6 +208,85 @@ class MessageTests(unittest.TestCase):
             self.assertEqual(self.inspect(result)["status"], "outcome_unknown")
         self.assertEqual(len(self.transport.calls), count)
 
+    def check_cli_write_failure(self, failure, expected):
+        settings = dict(self.settings, transport="lark_cli", cli_argv=["synthetic-lark"],
+                        cli_config_dir=str(self.root), expected_app_id="cli_fixture")
+        posts = []
+        def process(argv, stdin, **kwargs):
+            if "config" in argv:
+                return ProcessResult(dumps(dict(appId="cli_fixture", brand="feishu")))
+            if "POST" in argv:
+                posts.append(True)
+                return failure
+            return ProcessResult(dumps(dict(ok=True, identity="bot", data={})))
+        def send(**kwargs):
+            return messages.send(self.store, settings, "cli-rejection", "chat_id", "oc_fixture",
+                                 self.source, confirm=True, process=process, **kwargs)
+        with patch("work_assistant.lark_cli.time.sleep"):
+            result = send()
+            row = self.store.get(result["action_id"])["data"]
+            for entry in (result, row, self.inspect(result), send()):
+                self.assertEqual(entry["status"], "outcome_unknown")
+                self.assertEqual(entry.get("cause"), expected)
+                self.assertNotIn("private", dumps(entry["cause"]))
+            self.assertFalse(messages.send_preflight_failed(row, inbound=True))
+            with self.assertRaises(messages.MessageError):
+                send(retry_preflight=True, reason="must not repeat")
+        self.assertEqual(len(posts), 1)
+
+    def test_cli_rejection_cause_keeps_only_classification(self):
+        error = dict(type="authorization", subtype="missing_scope", code=12345,
+                     message="private message", request_id="private-id", url="https://private.invalid")
+        failure = ProcessResult(returncode=1, stderr=dumps(dict(ok=False, identity="bot", error=error)))
+        self.check_cli_write_failure(failure, dict(exception="APIError", type="authorization",
+                                                  subtype="missing_scope", code=12345))
+
+    def test_cli_unparsable_failure_marks_envelope(self):
+        self.check_cli_write_failure(ProcessResult(returncode=1, stderr="private broken output"),
+                                     dict(exception="AmbiguousError", envelope="unparsed"))
+
+    def test_cli_untyped_json_is_unparsed(self):
+        failure = ProcessResult(returncode=1, stderr=dumps(dict(ok=False, error=dict(message="private"))))
+        self.check_cli_write_failure(failure, dict(exception="AmbiguousError", envelope="unparsed"))
+
+    def test_cli_killed_cause(self):
+        self.check_cli_write_failure(ProcessResult(returncode=-9, stderr="private output"),
+                                     dict(exception="AmbiguousError", process="killed"))
+
+    def test_cli_truncated_cause_even_when_runner_killed_process(self):
+        self.check_cli_write_failure(ProcessResult(truncated=True, returncode=-9, stderr="private output"),
+                                     dict(exception="AmbiguousError", process="truncated"))
+
+    def test_cli_invalid_utf8_cause(self):
+        self.check_cli_write_failure(ProcessResult(invalid_utf8=True, stderr="private output"),
+                                     dict(exception="AmbiguousError", process="invalid_utf8"))
+
+    def test_cli_write_timeout_is_identifiable_without_output(self):
+        self.check_cli_write_failure(ProcessResult(timed_out=True, stderr="private output"),
+                                     dict(exception="CLITimeoutError"))
+
+    def test_cli_unknown_rejection_retains_safe_network_cause(self):
+        error = dict(type="network", subtype="transport", retryable=True, code=True, message="private")
+        failure = ProcessResult(returncode=1, stderr=dumps(dict(ok=False, error=error)))
+        self.check_cli_write_failure(failure, dict(exception="AmbiguousError", type="network",
+                                                  subtype="transport"))
+
+    def test_cli_invalid_fields_use_fixed_labels(self):
+        error = dict(type="ou_private", subtype="https://private.invalid/"+"x"*100, code=10**60)
+        failure = ProcessResult(returncode=1, stderr=dumps(dict(ok=False, error=error)))
+        self.check_cli_write_failure(failure, dict(exception="AmbiguousError", type="unlisted",
+                                                  subtype="unlisted"))
+
+    def test_write_cause_does_not_copy_arbitrary_exception_attributes(self):
+        failure = APIError("private")
+        failure.cli_error = dict(type="api", subtype="ou_private", code="private",
+                                 message="private", url="https://private.invalid", token="private")
+        self.transport.send_error = failure
+        result = self.send()
+        self.assertEqual(result["status"], "outcome_unknown")
+        self.assertEqual(result.get("cause"), dict(exception="APIError", type="api", subtype="unlisted"))
+        self.assertNotIn("private", dumps(self.store.get(result["action_id"])["data"]["cause"]))
+
     def test_missing_send_message_id_is_unknown(self):
         self.transport.send_response = {"chat_id": "oc_fixture"}
         result = self.send()

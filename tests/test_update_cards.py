@@ -76,6 +76,19 @@ class UpdateCardTests(unittest.TestCase):
         check = messages.inspect(self.store,self.settings,result['action_id'],transport=self.http)
         self.assertFalse(check['checks']['content'])
 
+    def test_patch_timeout_cause_survives_inspection_without_repeating(self):
+        self.prepare()
+        self.failure = TimeoutError("private message")
+        result = self.update()
+        self.assertEqual(result["status"], "outcome_unknown")
+        row = self.store.get(result["action_id"])["data"]
+        self.assertFalse(messages.patch_not_sent(self.store, result["request_id"], self.original["action_id"]))
+        checked = messages.inspect(self.store, self.settings, result["action_id"], transport=self.http)
+        self.assertEqual(checked["verification_status"], "verified")
+        for entry in (result, row, checked, self.update()):
+            self.assertEqual(entry.get("cause"), dict(exception="TimeoutError"))
+        self.assertEqual(sum(method=="PATCH" for method, _, _ in self.calls), 1)
+
     def test_expiry_after_update_intent_skips_reauthentication(self):
         self.prepare()
         calls = []

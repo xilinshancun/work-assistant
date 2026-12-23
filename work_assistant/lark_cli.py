@@ -66,8 +66,38 @@ def isolated_environment(settings):
     return env
 
 
+_DEFINITE = {"validation": {"invalid_argument", "failed_precondition", "command_unavailable"},
+            "authentication": {"token_missing", "token_invalid", "token_expired", "dpop_key_missing", "dpop_proof_failed"},
+            "authorization": {"missing_scope", "user_unauthorized", "app_scope_not_applied",
+                              "token_scope_insufficient", "app_unavailable", "app_disabled", "permission_denied"},
+            "config": {"invalid_client", "invalid_config", "not_configured"},
+            "api": {"invalid_parameters", "ownership_mismatch", "cross_tenant", "cross_brand"}}
+# Diagnostic categories never extend the list of definite rejections.
+_ERROR_TYPES = set(_DEFINITE) | {"network"}
+_ERROR_SUBTYPES = set().union(*_DEFINITE.values()) | {"transport", "server_error", "timeout", "rate_limited"}
+
+
+def error_labels(error):
+    """Allowlist short CLI enums. A token or identifier can also look like an enum."""
+    labels = {}
+    if type(error) is not dict:
+        return labels
+    for name, choices in (("type", _ERROR_TYPES), ("subtype", _ERROR_SUBTYPES)):
+        value = error.get(name)
+        if name in error:
+            labels[name] = value if type(value) is str and value in choices else "unlisted"
+    code = error.get("code")
+    if type(code) is int and -(2**31) <= code < 2**31:
+        labels["code"] = code
+    return labels
+
+
 class ValidationError(APIError):
     """A rejected CLI argument or invalid resource receipt cannot be retried."""
+
+
+class CLITimeoutError(AmbiguousError):
+    """The process exceeded its deadline, with no guarantee about remote effects."""
 
 
 class LarkCLI(Feishu):
@@ -100,8 +130,13 @@ class LarkCLI(Feishu):
             raise APIError("lark_cli could not start; no request was launched") from None
         except (OSError, ValueError):
             raise AmbiguousError("lark_cli interrupted; inspect remote state before retry") from None
-        if result.timed_out or result.truncated or result.returncode < 0 or result.invalid_utf8:
-            raise AmbiguousError("lark_cli timeout, interruption, output limit or invalid UTF-8; no automatic retry")
+        if result.timed_out:
+            raise CLITimeoutError("lark_cli timeout; no automatic retry")
+        if result.truncated or result.returncode < 0 or result.invalid_utf8:
+            failure = AmbiguousError("lark_cli interruption, output limit or invalid UTF-8; no automatic retry")
+            # The runner may kill the process when it reaches the output limit.
+            failure.cli_process = "truncated" if result.truncated else "killed" if result.returncode < 0 else "invalid_utf8"
+            raise failure
         return result
 
     @staticmethod
@@ -123,24 +158,28 @@ class LarkCLI(Feishu):
     @staticmethod
     def _reject(result):
         # Only explicit, typed rejections establish that an operation was refused.
-        envelope = LarkCLI._json(result.stderr)
+        try:
+            envelope = LarkCLI._json(result.stderr)
+        except AmbiguousError as failure:
+            failure.cli_unparsed = True
+            raise
         error = envelope.get("error") if type(envelope) is dict else None
+        failure = AmbiguousError("lark_cli request failed without a definite rejection; inspect remote state")
         if (type(envelope) is dict and envelope.get("ok") is False and
                 envelope.get("identity") in (None, "bot") and type(error) is dict):
             category, subtype = error.get("type"), error.get("subtype")
-            definite = {"validation": {"invalid_argument", "failed_precondition", "command_unavailable"},
-                        "authentication": {"token_missing", "token_invalid", "token_expired", "dpop_key_missing", "dpop_proof_failed"},
-                        "authorization": {"missing_scope", "user_unauthorized", "app_scope_not_applied",
-                                          "token_scope_insufficient", "app_unavailable", "app_disabled", "permission_denied"},
-                        "config": {"invalid_client", "invalid_config", "not_configured"},
-                        "api": {"invalid_parameters", "ownership_mismatch", "cross_tenant", "cross_brand"}}
-            if not error.get("retryable") and subtype in definite.get(category, set()):
-                # Never include server text, URLs, user identifiers, tokens or raw output.
-                code = error.get("code")
-                suffix = " code=%s" % code if type(code) is int else ""
+            labels = error_labels(error)
+            if (not error.get("retryable") and isinstance(category, str) and isinstance(subtype, str)
+                    and subtype in _DEFINITE.get(category, set())):
+                suffix = " code=%s" % labels["code"] if "code" in labels else ""
                 exc = ValidationError if category == "validation" or subtype == "invalid_parameters" else APIError
-                raise exc("lark_cli rejected request: %s/%s%s" % (category, subtype, suffix))
-        raise AmbiguousError("lark_cli request failed without a definite rejection; inspect remote state")
+                failure = exc("lark_cli rejected request: %s/%s%s" % (category, subtype, suffix))
+            failure.cli_error = labels
+            if "type" not in error and "subtype" not in error:
+                failure.cli_unparsed = True
+        else:
+            failure.cli_unparsed = True
+        raise failure
 
     def check_configuration(self):
         result = self._run(["config", "show"])

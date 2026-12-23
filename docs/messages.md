@@ -71,6 +71,10 @@ request-id 在共享 journal 内全局绑定原始目标类型／ID 和精确内
 
 发送在 request 锁及相同目标／内容的锁内执行：先认证，再持久写入 `sending`，最后才 POST。POST 阶段的所有 APIError、超时、断连、损坏响应、缺 message_id 或进程中断均保守记为 `outcome_unknown`。公共 adapter 的 APIError 没有结构化的“未生效”保证，因此不解析错误字符串猜测状态码或声称消息明确未发送。重启看见残留 `sending` 只恢复成 unknown，不重发。认证失败且尚未进入 sending 时仍为 `failed`／`not_sent`，因为消息 POST 尚未开始。普通重复 confirm 仍不重试。仅对明确从未进入发送阶段的认证失败，可显式使用下述恢复入口。
 
+写入发送意图后，如果 POST 或 PATCH 抛出异常，可在回执和 `inspect` 的 `cause` 中查看异常类名（`exception`）。即使错误类型表示请求被拒绝，发送结果仍为 `outcome_unknown`，不能据此重发。
+
+使用 lark-cli 时，`cause` 还会保留已知的 `type`、`subtype` 和 32 位有符号整数 `code`。未知分类显示为 `unlisted`。无法从标准错误解析出分类时，`envelope` 显示为 `unparsed`。`process` 可区分进程被终止（`killed`）、输出截断（`truncated`）和无效 UTF-8（`invalid_utf8`）。诊断字段不保存服务端报错正文、链接、标识符或令牌。
+
 不同 request-id 若目标和内容与已有 preparing／sending／unknown／verification_pending 动作一致，会被阻止，以免自动替换 ID 绕过未知状态。不同内容的新用户请求不能代替对原 unknown 的处理；Skill 必须持续沿用原逻辑请求 ID。用户对一个**已明确未发送的失败**作新授权时，由原始会话单独处理新的逻辑请求，工具不会自动建立它。
 
 POST 返回的 message_id 先落盘，然后 GET 此 ID，只在以下检查全部通过时返回 `completed` + `verification_status=verified`：
