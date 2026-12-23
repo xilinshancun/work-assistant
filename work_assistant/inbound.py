@@ -1175,10 +1175,16 @@ class Engine:
         if self.settings.get('paseo_project_id') and data['event']['chat_type']=='group':
             title=self._group_title(data['event'])
             record=self.save(record,workspace_intent={'project_id':self.settings['paseo_project_id'],'title':title,'at':now()})
+            try:self.store.sync_intent()
+            except (OSError,ValueError):
+                return self.final(self.save(record,error='workspace_not_started'),GROUP_FAILURE,'needs_user')
             workspace=self.paseo.create_workspace(str(cwd),title)
             record=self.save(record,paseo_workspace_id=workspace)
             placement['workspace_id']=workspace
         record=self.save(record,status='gpt_dispatching',gpt_unresolved=True,launch_intent={'key':record['id'],'cwd':str(cwd),'request_hash':digest(payload),'at':now()})
+        try:self.store.sync_intent()
+        except (OSError,ValueError):
+            return self.final(self.save(record,gpt_unresolved=False,error='task_not_started'),GROUP_FAILURE,'needs_user')
         try:bid=self.paseo.launch(record['id'],str(cwd),request,result,**placement)
         except BaseException as exc:
             record=self.save(record,status='outcome_unknown',error='launch_acknowledgement_unknown; inspect label only')

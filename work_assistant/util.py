@@ -7,6 +7,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+# Match real Feishu ID bodies, not code names such as om_id, on_message or cli_timeout.
+# Known bodies are hexadecimal, sometimes with an x, and at least 12 characters long.
+# Longer bodies with other letters count only if they contain several digits.
+FEISHU_ID = re.compile(r"(?<![A-Za-z0-9_])(?:o[cumn]|omt|cli)_"
+                       r"(?:(?=[a-fx]*[0-9])[0-9a-fx]{12,}(?![A-Za-z0-9])"
+                       r"|(?=(?:[A-Za-z]*[0-9]){3})[A-Za-z0-9]{16,})[A-Za-z0-9_-]*")
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 

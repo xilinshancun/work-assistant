@@ -64,7 +64,7 @@ class Blocks(unittest.TestCase):
                 self.assertEqual(esc.clean(text),text)
 
     def test_private_identifiers_and_key_values_are_masked(self):
-        for marker in ('inbound_'+'a'*32,'oc_fixture','ou_guest1',mid(42),
+        for marker in ('inbound_'+'a'*32,'oc_'+'0a1b'*8,'ou_'+'0a1b'*8,'om_'+'0a1b'*8,'om_x100b'+'0a1b'*7,
                        'AK='+'fixture-01','SK='+'fixture/02+=='):
             with self.subTest(kind=marker[:2]):
                 self.assertEqual(esc.clean('请核查'+marker+'，再确认。'),'请核查[已隐藏]，再确认。')
@@ -103,10 +103,15 @@ class Blocks(unittest.TestCase):
                 self.assertEqual(esc.clean('核对/'+root+'/fixture位置'),'核对[已隐藏]位置')
 
     def test_identifiers_need_an_id_shape(self):
-        for raw in ('inbound_'+'a'*32,'inbound_deadbeef','omt_fixture','cli_fixture'):
+        for raw in ('inbound_'+'a'*32,'inbound_deadbeef','omt_'+'0a1b'*3,'omt_'+'0a1b'*4,'cli_a'+'0a1b2'*3,
+                    'cli_a5'+'0b0x26e'*2):
             with self.subTest(raw=raw):
                 self.assertEqual(esc.clean('核对'+raw+'由谁'),'核对[已隐藏]由谁')
         self.assertEqual(esc.clean('inbound_'+'a'*32+'_tail'),'[已隐藏]_tail')
+        for text in ('cli_timeout','cli_timeout_seconds','cli_argv','om_id','oc_name','ou_id','omt_topic','on_message',
+                     'on_call_end','om_fixture1','on_sha256checksum','oc_conversationname'):
+            with self.subTest(text=text):
+                self.assertEqual(esc.clean('核对'+text+'由谁'),'核对'+text+'由谁')
 
     def test_url_keeps_attached_chinese_text(self):
         for raw,expected in [('请看https://example.invalid/a?b=c是否公开','请看[已隐藏]是否公开'),

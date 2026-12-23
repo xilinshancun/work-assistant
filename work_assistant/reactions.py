@@ -264,6 +264,15 @@ def add(store, settings, request_id, chat_id, message_id, emoji="Get", confirm=F
         intent = {"method": "POST", "path": _path(message_id), "body_hash": digest(body), "at": now()}
         record = messages._save(store, record, status="sending", verification_status="unresolved", post_intent=intent)
         try:
+            store.sync_intent()
+        except BaseException as exc:
+            record = messages._save(store, record, status="failed", verification_status="not_added", post_intent=None,
+                                    error="intent_sync_failed; no reaction POST started",
+                                    diagnostic=attempt.diagnostic(exc))
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            return _receipt(record)
+        try:
             attempt.phase = "post"
             item = _item(client.request("POST", _path(message_id), body))
             if item["operator_type"] != "app" or item["operator_id"] != app or item["emoji_type"] != emoji:

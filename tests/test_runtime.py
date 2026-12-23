@@ -225,7 +225,7 @@ class RunTests(Base):
         run_task(self.s, fake, ident, followup="Please check one more synthetic file")
         self.assertEqual(fake.calls[1][1]["session_id"], "test-session")
 
-    def test_every_store_connection_survives_power_loss(self):
+    def test_every_store_connection_syncs_each_commit(self):
         other = Store(self.s.root)
         self.addCleanup(other.close)
         reopened = Store(self.root / "state")

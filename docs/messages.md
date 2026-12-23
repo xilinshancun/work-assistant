@@ -69,7 +69,7 @@ GET 中的 main/thread，`placement_matches_request` 单独表示是否一致。
 
 request-id 在共享 journal 内全局绑定原始目标类型／ID 和精确内容哈希，不按项目、日期或 worker 分开。相同 request-id 改目标或正文会拒绝；相同请求已完成则返回原 action_id、message_id 和核验结果，零发送请求。每个动作在任何发送之前生成并保存一个稳定 UUID（36 字符）、模式 0600 的原文字节副本及目标／内容哈希。不会把模型输出字段当成授权。
 
-发送在 request 锁及相同目标／内容的锁内执行：先认证，再持久写入 `sending`，最后才 POST。POST 阶段的所有 APIError、超时、断连、损坏响应、缺 message_id 或进程中断均保守记为 `outcome_unknown`。公共 adapter 的 APIError 没有结构化的“未生效”保证，因此不解析错误字符串猜测状态码或声称消息明确未发送。重启看见残留 `sending` 只恢复成 unknown，不重发。认证失败且尚未进入 sending 时仍为 `failed`／`not_sent`，因为消息 POST 尚未开始。普通重复 confirm 仍不重试。仅对明确从未进入发送阶段的认证失败，可显式使用下述恢复入口。
+发送在 request 锁及相同目标／内容的锁内执行：先认证，再提交 `sending` 并把日志同步到存储设备，最后才 POST。macOS 上用 `F_FULLFSYNC` 同步，其他系统用 `fsync`。同步失败时不发 POST，记为 `failed`／`not_sent`，可用下述恢复入口重试。卡片 PATCH 和 reaction POST 也先同步写入意图。POST 阶段的所有 APIError、超时、断连、损坏响应、缺 message_id 或进程中断均保守记为 `outcome_unknown`。公共 adapter 的 APIError 没有结构化的“未生效”保证，因此不解析错误字符串猜测状态码或声称消息明确未发送。重启看见残留 `sending` 只恢复成 unknown，不重发。认证失败且尚未进入 sending 时仍为 `failed`／`not_sent`，因为消息 POST 尚未开始。普通重复 confirm 仍不重试。仅对明确从未发起 POST 的失败，可显式使用下述恢复入口。
 
 写入发送意图后，如果 POST 或 PATCH 抛出异常，可在回执和 `inspect` 的 `cause` 中查看异常类名（`exception`）。即使错误类型表示请求被拒绝，发送结果仍为 `outcome_unknown`，不能据此重发。
 
@@ -290,6 +290,6 @@ in private local configuration.
 
 机器人 CLI 认证预检可在 1 秒和 3 秒后各重试一次，进程按解析后的可执行文件、参数、配置目录、配置文件版本、profile 和应用 ID 缓存成功结果 10 分钟，仅新客户端首次认证时检查有效期，写入发送意图后不会因过期重新认证。
 
-在原 `send` 命令上增加 `--retry-preflight --reason "操作者核查依据"`，先 dry-run，再 confirm。原动作必须是 `failed/not_sent`，且日志证明认证失败或引用回复的原消息预检失败。请求须未收到 ACK、没有 message_id、没有待核实请求。更新、已决议记录及任何未知状态均拒绝。原身份、目标、内容、私有源文件和 UUID 必须一致。已完成的请求仍返回 no-op。
+在原 `send` 命令上增加 `--retry-preflight --reason "操作者核查依据"`，先 dry-run，再 confirm。原动作必须是 `failed/not_sent`，且日志证明认证失败、引用回复的原消息预检失败，或写入意图未能同步。请求须未收到 ACK、没有 message_id、没有待核实请求。更新、已决议记录及任何未知状态均拒绝。原身份、目标、内容、私有源文件和 UUID 必须一致。已完成的请求仍返回 no-op。
 
 预览不联网、不写恢复审计。confirm 在原请求与目标内容双锁内重新核对，先原子保存完整失败状态、操作者 reason 与恢复意图，再走原认证和发送前意图记录，最多发起一次消息 POST。原 action/request-id/UUID 不变；保留历史失败审计，不清除 journal，不创建替代动作。若认证再次失败，仍记 failed/not_sent；若已进入 sending 后超时或崩溃，仍须 inspect，不能再通过本入口重发。该能力不授权自动恢复、改稿或新目标发送。

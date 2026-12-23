@@ -145,10 +145,10 @@ the source group.
   root such as `/data` or `~/`, up to whitespace, punctuation or a word that
   resumes the sentence, such as “由谁” or “是否”. A last segment that starts
   in ASCII and has no file extension ends at its first Chinese character.
-  In a URL, a Chinese segment is hidden only between two slashes.
-  Treat the items as model suggestions.
-  They cannot select recipients, authorize work or launch a task. The
-  guest keeps read-only access.
+  In a URL, a Chinese segment is hidden only between two slashes. Feishu IDs
+  are recognized by length and digits, so code names such as `om_id` stay.
+- Treat the items as model suggestions. They cannot select recipients,
+  authorize work or launch a task. The guest keeps read-only access.
 
 The settings hash excludes both forwarding options. The listener freezes
 the decision with the group answer. `inbound inspect` shows the decision,

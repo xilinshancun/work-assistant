@@ -1,7 +1,9 @@
 """SQLite journal and durable exclusion. Locks never expire into permission to replay."""
+import errno
 import json
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from .util import now, uid, dumps, digest
@@ -21,15 +23,68 @@ class Busy(ValueError):
     pass
 
 
+# One descriptor per database file, shared by every Store in this process. Standard
+# SQLite uses POSIX locks, which a process loses on closing any descriptor for the
+# file. This one therefore opens before the first connection and closes after the last.
+_MAIN_FILES = {}
+_MAIN_FILES_LOCK = threading.Lock()
+
+
+def _acquire_main(path):
+    with _MAIN_FILES_LOCK:
+        if path.exists():
+            info = path.stat()
+            entry = _MAIN_FILES.get((info.st_dev, info.st_ino))
+            if entry:
+                entry[1] += 1
+                return info.st_dev, info.st_ino
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+        info = os.fstat(fd)
+        _MAIN_FILES[info.st_dev, info.st_ino] = [fd, 1]
+        return info.st_dev, info.st_ino
+
+
+def _release_main(key):
+    with _MAIN_FILES_LOCK:
+        entry = _MAIN_FILES[key]
+        entry[1] -= 1
+        if not entry[1]:
+            del _MAIN_FILES[key]
+            os.close(entry[0])
+
+
+def _full_sync(fd):
+    """Flush the drive cache too. On macOS, fsync alone does not."""
+    import fcntl
+    command = getattr(fcntl, "F_FULLFSYNC", None)
+    if command is not None:
+        try:
+            fcntl.fcntl(fd, command)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EINVAL, errno.ENOTTY):
+                raise
+    os.fsync(fd)
+
+
 class Store:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._main = _acquire_main(self.root / "state.sqlite3")
+        self.db = None
+        try:
+            self._open()
+        except BaseException:
+            self.close()
+            raise
+
+    def _open(self):
         self.db = sqlite3.connect(str(self.root / "state.sqlite3"), timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
-        -- Recovery trusts a committed `sending` row, so it must survive power loss.
-        -- WAL defaults to synchronous=NORMAL here, and macOS needs F_FULLFSYNC.
+        -- Sync the WAL on each commit. Apple's SQLite issues only an ordering barrier
+        -- even with fullfsync on, so write intents also need sync_intent().
         PRAGMA synchronous=FULL;
         PRAGMA fullfsync=ON;
         PRAGMA foreign_keys=ON;
@@ -48,7 +103,32 @@ class Store:
             raise ValueError("unsupported database schema")
 
     def close(self):
-        self.db.close()
+        if self.db is not None:
+            self.db.close()
+        if self._main is not None:
+            key, self._main = self._main, None
+            _release_main(key)
+
+    def sync_intent(self):
+        """Put committed rows on stable storage before the external write they guard.
+
+        Recovery treats a missing intent as proof that nothing was sent. If this
+        raises, the caller must skip the external call and record it as unsent.
+        """
+        if self.db.in_transaction:
+            raise ValueError("write intent is not committed")
+        # WAL first. A concurrent checkpoint can move rows only from the WAL to the
+        # main file, so a row missing from the first file is in the second.
+        try:
+            wal = os.open(str(self.root / "state.sqlite3-wal"), os.O_RDONLY)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                _full_sync(wal)
+            finally:
+                os.close(wal)
+        _full_sync(_MAIN_FILES[self._main][0])
 
     @contextmanager
     def transaction(self):

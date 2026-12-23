@@ -3,7 +3,7 @@ from datetime import datetime
 import re
 
 from .inbound_guest import answer_text, join_label
-from .util import dumps, outbound_guard
+from .util import FEISHU_ID, dumps, outbound_guard
 
 
 OPEN = '<<待确认>>'
@@ -41,9 +41,7 @@ PATH = re.compile(
     r'|[a-zA-Z0-9_.$+%~-]+(?:[\\/][a-zA-Z0-9_.$+%~-]+)+)')
 # Product names whose suffix is not a file extension, as in React/Next.js.
 PRODUCT = re.compile(r'(?:Node|Next|Vue|Nuxt|Nest|React|Express|Three|Angular|Electron|D3)\.js|(?:ASP)?\.NET')
-PRIVATE_ID = re.compile(
-    r'(?<![a-zA-Z0-9_])(?:inbound_(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8,}(?![a-zA-Z0-9_]))'
-    r'|(?:o[cum]|omt|cli)_[a-zA-Z0-9_-]+)')
+INBOUND_ID = re.compile(r'(?<![a-zA-Z0-9_])inbound_(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8,}(?![a-zA-Z0-9_]))')
 KEY_NAME = r'(?:secret_access_key|access_key_id|access_key|secret_key|ak|sk)'
 NEXT_KEY = KEY_NAME + r'\s*[=:：]'
 # An unquoted value is an ASCII run with a letter or digit. It ends before another
@@ -98,7 +96,7 @@ def clean(value):
     value = value.replace(MASK, '').replace(OPEN, '').replace(CLOSE, '')
     value = KEY_VALUE.sub(MASK, URL.sub(mask_url, value))
     value = ' '.join(PATH.sub(mask_path, part) for part in value.split())
-    value = answer_text(PRIVATE_ID.sub(MASK, value).replace(MASK, HIDDEN))
+    value = answer_text(FEISHU_ID.sub(MASK, INBOUND_ID.sub(MASK, value)).replace(MASK, HIDDEN))
     try:
         outbound_guard(value)
         value.encode('utf-8')

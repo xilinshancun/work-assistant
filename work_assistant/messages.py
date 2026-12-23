@@ -338,6 +338,7 @@ def _readback(store, record, client, persist=True):
 
 AUTH_NOT_SENT = "authentication_failed_before_send; no message request started"
 SOURCE_NOT_SENT = "reply_source_preflight_failed; no reply request started"
+SYNC_NOT_SENT = "intent_sync_failed; no message request started"
 
 
 def send_preflight_failed(data, *, inbound=False):
@@ -352,6 +353,8 @@ def send_preflight_failed(data, *, inbound=False):
         return False
     if inbound and data.get("error") == "interrupted_before_send; no message request started":
         return True  # _recover observed preparing under the same request lock.
+    if data.get("error") == SYNC_NOT_SENT:
+        return True
     reply = bool(data.get("reply_to_message_id"))
     return ((data.get("error") == AUTH_NOT_SENT or (reply and data.get("error") == SOURCE_NOT_SENT))
             and (reply or data.get("expected_sender_app_id") is None))
@@ -507,6 +510,13 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
         if store.db.in_transaction or record["data"]["status"] != "sending":
             raise MessageError("send intent was not committed")
         try:
+            store.sync_intent()
+        except BaseException as exc:
+            record = _save(store, record, status="failed", verification_status="not_sent", error=SYNC_NOT_SENT)
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            return _receipt(record)
+        try:
             body = {"receive_id": receive_id, "msg_type": msg_type, "content": dumps(card if card is not None else {"text": text}),
                     "uuid": record["data"]["uuid"]}
             path = "/im/v1/messages?" + urlencode({"receive_id_type": receive_id_type})
@@ -549,7 +559,9 @@ def patch_not_sent(store, request_id, parent):
     """Prove that this exact request never crossed the durable PATCH boundary."""
     ident = _action_id(request_id)
     record = _find(store, ident)
-    if any(row["data"].get("action_id") == ident for row in store.records("message_update_intent")):
+    unsent = {row["data"]["intent_id"] for row in store.records("message_update_not_started")}
+    if any(row["data"].get("action_id") == ident and row["id"] not in unsent
+           for row in store.records("message_update_intent")):
         return False
     if record is None:
         return True
@@ -666,7 +678,7 @@ def update_card(store, settings, action_id, request_id, card_file, confirm=False
         path = "/im/v1/messages/" + quote(old["message_id"], safe="")
         pending = {"method": "PATCH", "path": path, "body_hash": digest({"content": dumps(card)})}
         with store.transaction():
-            store.record("message_update_intent", {"action_id": ident, "update_parent": action_id,
+            intent = store.record("message_update_intent", {"action_id": ident, "update_parent": action_id,
                          "message_id": old["message_id"], "pending": pending, "text_sha256": text_hash})
             store.record("message_supersession", {"action_id": action_id, "superseded_by": ident,
                          "prior_state": checked["data"], "basis": "explicit_update_intent"})
@@ -675,6 +687,17 @@ def update_card(store, settings, action_id, request_id, card_file, confirm=False
             store.update_record(ident, dict(record["data"], status="sending", verification_status="unresolved", pending=pending,
                                            previous_projection_hash=checked['data']['readable_card_hash']))
         record = store.get(ident)
+        try:
+            store.sync_intent()
+        except BaseException as exc:
+            with store.transaction():
+                store.record("message_update_not_started", {"action_id": ident, "intent_id": intent["id"]})
+                store.update_record(action_id, old)
+                store.update_record(ident, dict(record["data"], status="failed", verification_status="not_updated",
+                                               pending=None, error="intent_sync_failed; no PATCH started"))
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            return _receipt(store.get(ident))
         try:
             client.request("PATCH", path, {"content": dumps(card)})
             record = _save(store, record, send_acknowledged=True, pending=None,
