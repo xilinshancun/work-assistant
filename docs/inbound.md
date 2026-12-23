@@ -552,9 +552,18 @@ proves success: an initial `inspect` must be idle, `wait ID --timeout 1s --json`
 must report idle, and an independent fresh `inspect --json` must again report
 Status=idle and PendingPermissions=[]. Running snapshots return immediately so
 the listener can process new messages while the agent runs. Timeouts keep
-waiting without a new prompt. Transient read-only CLI lookup/inspection failures
-retain the original state and record a consecutive count and timestamp. A successful
-query clears the count; only ten consecutive failures consume a diagnostic final.
+waiting without a new prompt.
+
+While a task runs, each status check has 10 seconds in total, and so does each
+label lookup or tool log read. After a failure the listener pauses that kind
+of query for that task for 10, 30, 60 and then 120 seconds, so an answer can appear up to
+two minutes after Paseo recovers. A timeout proves nothing about the task. It
+never ends the task, releases its slot or sends a message, however often it
+happens. The slot stays taken until Paseo answers. Other transient failures,
+such as a nonzero exit, are counted. A successful query clears the count, and
+ten failures without a success in between send one diagnostic final, after
+about 14 minutes.
+
 Malformed protocol or mismatched agent/workspace identity still stops immediately.
 This read-only recovery never retries `run` or message writes. Agent wait timeouts keep
 waiting without prompts; error/permission states yield needs_user diagnostics,
@@ -709,7 +718,8 @@ owner's running deep task, it reads the last 40 tool log lines with
 `paseo logs ID --filter tools --tail 40`. Only fixed labels appear on the
 card. The progress record stores categories, counts and a stream offset,
 without tool inputs or partial answers. A failed log read keeps the last
-steps and does not count toward the task's query failure limit.
+steps and does not count toward the task's query failure limit. Log reads have
+their own pauses of the same lengths, and stop while status queries are failing.
 
 The listener updates at most once per poll. The first `thinking_max_ticks`
 updates (40 by default) use `thinking_tick_s` (15 seconds). Further updates
@@ -725,9 +735,9 @@ Cards created before slow updates were introduced stop at the original
 fast limit or once the combined time budget has passed. They receive no
 last frame.
 
-The bot needs message update permission. Paseo tool log reads and progress
-PATCH calls use the shorter of `thinking_tick_timeout_s` (15 seconds by
-default) and the corresponding CLI timeout.
+The bot needs message update permission. Progress PATCH calls use the shorter
+of `thinking_tick_timeout_s` (15 seconds by default) and the CLI timeout. Tool
+log reads use the shorter of `thinking_tick_timeout_s` and 10 seconds.
 If the initial group POST is known never to have started, the listener tries
 a reaction. An unverified initial card or progress update stops further
 updates and leaves the answer as a separate quoted reply.

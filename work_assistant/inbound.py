@@ -16,7 +16,7 @@ import unicodedata
 from .config import load, resolve_path
 from .executors import Providers
 from . import hosts
-from .hosts.base import ProtocolError, QueryError, NotStarted, Unknown, Ambiguous, TaskRef, private_write, read_result, task_dir
+from .hosts.base import ProtocolError, QueryError, QueryTimeout, NotStarted, Unknown, Ambiguous, TaskRef, private_write, read_result, task_dir
 from .inbound_ledger import (Ledger,GROUP_FAILURE,AGENT_STOPPED,RESULT_MISSING,PROCESSING_FAILED,
                              LAUNCH_UNCONFIRMED,HOST_UNAVAILABLE,WORKSPACE_AMBIGUOUS,EMPTY_ANSWER,UNSAFE_ANSWER)
 from .inbound_transport import Consumer, MAX_LINE
@@ -37,6 +37,7 @@ RUNNING={'notice_pending','received','triaging','quick_answer','escalating','pre
          'gpt_dispatching','gpt_running','outcome_unknown','finalizing','gpt_done','guest_queued','guest_running'}
 RESULT='.wa-inbound-result.json'
 MAX_QUERY_FAILURES=10
+QUERY_BACKOFF=(10,30,60,120)  # Pause between failed status queries. The last delay repeats.
 LAUNCH_SETTLE_S=600  # A successful label lookup after this treats a missing launch as absent.
 PREFLIGHT_BACKOFF=(2,5,10)
 # Nothing is launched yet. The total exceeds the host's 120-second creation settle time.
@@ -629,14 +630,32 @@ class Engine:
             if data['status']=='guest_running':
                 run=inbound_guest.run_path(record['id'])
                 if str(run)==data['guest_run_dir'] and run.resolve()==run:
-                    return inbound_progress.guest_steps(run/'stdout',offset,previous)
-            elif data['status']=='gpt_running':
+                    return (*inbound_progress.guest_steps(run/'stdout',offset,previous),record)
+            elif (data['status']=='gpt_running' and not data.get('query_retries')
+                    and time.time()>=data.get('steps_retry_at',0)):
                 output=self.host.tool_logs(TaskRef.from_record(data),offset)
-                return inbound_progress.owner_steps(output) or previous,offset
+                if data.get('steps_retries'):record=self.save(record,steps_retries=0,steps_retry_at=0)
+                return inbound_progress.owner_steps(output) or previous,offset,record
+        except QueryError:
+            # Display-only reads never affect the task or its failure count. The
+            # first failure moves the status check to the next turn, so a stuck host
+            # costs one query per turn. Later ones must not, or it would never run.
+            used=data.get('steps_retries',0)
+            changes={} if used else {'query_retry_at':time.time()+1}
+            record=self.save(record,steps_retries=used+1,steps_retry_at=time.time()+self.pause(used),**changes)
         except Exception:
-            # Display-only reads never affect the task or its query failure counter.
             pass
-        return previous,offset
+        return previous,offset,record
+
+    @staticmethod
+    def query_waiting(record):return time.time()<record['data'].get('query_retry_at',0)
+
+    @staticmethod
+    def pause(used):return QUERY_BACKOFF[min(used,len(QUERY_BACKOFF)-1)]
+
+    def pause_queries(self,record,**changes):
+        used=record['data'].get('query_retries',0)
+        return self.save(record,query_retries=used+1,query_retry_at=time.time()+self.pause(used),**changes)
 
     def tick(self,record):
         data=record['data']
@@ -671,7 +690,7 @@ class Engine:
             interval=fast if seq<=fast_limit else slow
             if not expired and current-datetime.fromisoformat(data['progress_at']).timestamp()<interval:
                 return record
-            steps,offset=self.progress_steps(record)
+            steps,offset,record=self.progress_steps(record)
             elapsed=max(0,time.time()-started)
             if legacy and elapsed>budget:return record
             render={'seconds':int(elapsed),'queued':data['status']=='guest_queued','steps':steps,
@@ -1185,13 +1204,17 @@ class Engine:
         return self.save(record,status='gpt_running',agent_id=bid)
 
     def readonly_query(self,record,kind,query):
+        if self.query_waiting(record):return record,None,False
         try:value=query()
+        except QueryTimeout:
+            # No answer proves nothing about the task, however often it happens.
+            return self.pause_queries(record,query_last_failure_at=now(),query_failure_kind=kind+'_timeout'),None,False
         except QueryError as exc:
             count=record['data'].get('query_failure_count',0)+1
-            record=self.save(record,query_failure_count=count,query_last_failure_at=now(),query_failure_kind=kind)
+            record=self.pause_queries(record,query_failure_count=count,query_last_failure_at=now(),query_failure_kind=kind)
             if count>=MAX_QUERY_FAILURES:record=self.processing_error(record,exc)
             return record,None,False
-        record=self.save(record,query_failure_count=0,query_last_success_at=now(),query_failure_kind=None)
+        record=self.save(record,query_failure_count=0,query_retries=0,query_retry_at=0,query_last_success_at=now(),query_failure_kind=None)
         return record,value,True
 
     @staticmethod
@@ -1203,15 +1226,15 @@ class Engine:
         """After a diagnostic reply, reconcile by lookup only. Never send again."""
         data=record['data']
         if (data['status']!='outcome_unknown' or not data.get('gpt_unresolved') or not data.get('launch_intent')
-                or data.get('agent_id')):return record
+                or data.get('agent_id') or self.query_waiting(record)):return record
         try:matches=self.host.lookup(record['id'],data['cwd'],quick=True)
-        except QueryError:return record
+        except QueryError:return self.pause_queries(record)
         if len(matches)==1:return self.save(record,status='needs_user',agent_id=matches[0],launch_reconciled=True)
         if matches or not self.launch_settled(record):return record
         return self.save(record,status='needs_user',gpt_unresolved=False,error='launch_label_absent')
 
     def recover_launch(self,record):
-        record,matches,ok=self.readonly_query(record,'lookup',lambda:self.host.lookup(record['id'],record['data']['cwd']))
+        record,matches,ok=self.readonly_query(record,'lookup',lambda:self.host.lookup(record['id'],record['data']['cwd'],quick=True))
         if not ok:return record
         if len(matches)==1:return self.save(record,status='gpt_running',agent_id=matches[0],launch_reconciled=True)
         if not matches and self.launch_settled(record):

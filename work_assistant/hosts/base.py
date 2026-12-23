@@ -19,6 +19,10 @@ class QueryError(ProtocolError):
     """A failed read-only CLI query, safe to observe again without new actions."""
 
 
+class QueryTimeout(QueryError):
+    """The query got no answer in time. This says nothing about the task."""
+
+
 def private_write(path, raw, *, replace=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -97,7 +101,8 @@ def task_dir(day, key):
 
 
 class Host(Protocol):
-    """Reads fail with QueryError (transient) or ProtocolError (invalid).
+    """Reads fail with QueryTimeout (no answer), QueryError (transient) or
+    ProtocolError (invalid). inspect and tool_logs also run in the message loop.
     Mutations raise NotStarted before launch, Unknown after ambiguous effects.
     A host without deep tasks returns None from ensure_day. Quick lookups and
     listings run in the message loop and must fail within seconds. ensure_day also

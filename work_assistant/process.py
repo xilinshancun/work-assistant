@@ -118,6 +118,9 @@ def execute(argv, prompt, cwd, env=None, timeout=600, pass_fds=(), max_bytes=2 *
                 proc.terminate()
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # macOS refuses when every member of the group has already exited.
+            proc.terminate()
         try:
             proc.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
@@ -130,6 +133,8 @@ def execute(argv, prompt, cwd, env=None, timeout=600, pass_fds=(), max_bytes=2 *
                 proc.kill()
         except ProcessLookupError:
             pass
+        except PermissionError:
+            proc.kill()
         proc.wait()
 
     timed_out = False

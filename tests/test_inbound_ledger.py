@@ -24,6 +24,7 @@ class LedgerTests(unittest.TestCase):
     new_engine = base.InboundTests.new_engine
     accept = base.InboundTests.accept
     deep = base.InboundTests.deep
+    advance_due = base.InboundTests.advance_due
 
     def row(self, record):
         folder = self.engine.ledger.root / record['data']['ledger']['local'][:10]
@@ -309,7 +310,7 @@ class LedgerTests(unittest.TestCase):
         self.paseo.matches, self.paseo.crash = [], None
         with patch.object(self.paseo, 'lookup', side_effect=QueryError('synthetic')):
             for _ in range(inbound.MAX_QUERY_FAILURES+2):
-                r = self.engine.advance(r)
+                r = self.advance_due(r)
         self.assertTrue(r['data']['diagnostic_final'])
         replies = len(self.replies)
         started = inbound.datetime.fromisoformat(r['data']['launch_intent']['at']).timestamp()
@@ -335,7 +336,7 @@ class LedgerTests(unittest.TestCase):
         r = self.deep(message_id='om_deleted', **ext.GROUP)
         with patch.object(self.paseo, 'inspect', side_effect=QueryError('synthetic missing agent')):
             for _ in range(inbound.MAX_QUERY_FAILURES):
-                r = self.engine.advance(r)
+                r = self.advance_due(r)
             self.assertTrue(r['data']['gpt_unresolved'])
             with self.assertRaises(QueryError):
                 self.engine.resolve_finished(r['id'], 'still listed')

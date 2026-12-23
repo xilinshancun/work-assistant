@@ -47,13 +47,13 @@ class Steps(unittest.TestCase):
         self.assertEqual(cli.tool_logs('agent_fixture', '/fixture'), '[Shell] x')
         self.assertEqual(call.call_args.args[0], ['fixture','logs','agent_fixture','--filter','tools','--tail','40'])
         kwargs = call.call_args.kwargs
-        self.assertEqual((kwargs['cwd'], kwargs['timeout'], kwargs['inherit_env']), ('/fixture', 15, False))
+        self.assertEqual((kwargs['cwd'], kwargs['timeout'], kwargs['inherit_env']), ('/fixture', 10, False))
         cli.settings['thinking_tick_timeout_s'] = 9
         cli.tool_logs('agent_fixture', '/fixture')
         self.assertEqual(call.call_args.kwargs['timeout'], 9)
         cli.settings['thinking_tick_timeout_s'] = 90
         cli.tool_logs('agent_fixture', '/fixture')
-        self.assertEqual(call.call_args.kwargs['timeout'],75)
+        self.assertEqual(call.call_args.kwargs['timeout'], 10)
         call.return_value = ProcessResult(stdout='{}')
         cli.call(['inspect','agent_fixture','--json'], '/fixture')
         self.assertEqual(call.call_args.kwargs['timeout'], 75)
@@ -176,7 +176,7 @@ class Presentation(unittest.TestCase):
         r = self.engine.advance(self.accept(**ext.GROUP))
         r = self.engine.save(r, query_failure_count=9)
         for i in range(5):
-            r = self.engine.tick(self.due(r))
+            r = self.engine.tick(self.engine.save(self.due(r), steps_retry_at=0))
             raw = self.replies[-1][2]
             self.assertIn('正在处理 · ', raw)
             shown = json.loads(raw)['elements'][-1]['text']['content']

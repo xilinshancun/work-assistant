@@ -7,13 +7,13 @@ from ..process import execute, ProcessLaunchError
 from ..util import strict_json, digest, now
 from ..config import resolve_path
 
-from .base import DayRef, TaskRef, ProtocolError, QueryError, NotStarted, Unknown, Ambiguous, task_dir
+from .base import DayRef, TaskRef, ProtocolError, QueryError, QueryTimeout, NotStarted, Unknown, Ambiguous, task_dir
 APP = '/Applications/Paseo.app/Contents/Resources/bin/paseo'
 # A killed or timed-out CLI may leave a request that the daemon finishes later.
 # Longer than the creation timeout, so a listing after it settles the outcome.
 CREATE_SETTLE_S = 120
 CREATE_TIMEOUT_S = 20
-# Queries before a launch run in the message loop, so a stuck daemon must fail fast.
+# Queries run in the message loop, so a stuck daemon must fail fast.
 QUERY_TIMEOUT_S = 10
 
 
@@ -68,6 +68,8 @@ class Paseo:
         except OSError:
             error=ProtocolError if mutating else QueryError
             raise error('Paseo command unavailable; preserve original label/ID') from None
+        if result.timed_out and not mutating:
+            raise QueryTimeout('Paseo query timed out; its outcome is unknown')
         if result.returncode!=0 or result.timed_out:
             error=ProtocolError if mutating else QueryError
             raise error('Paseo command incomplete; preserve original label/ID; never repeat run')
@@ -77,7 +79,7 @@ class Paseo:
 
     def tool_logs(self,bid,cwd):
         return self._output(['logs',agent_id(bid),'--filter','tools','--tail','40'],cwd,
-                            timeout=min(self.settings.get('thinking_tick_timeout_s',15),self.settings['cli_timeout']))
+                            timeout=min(self.settings.get('thinking_tick_timeout_s',15),QUERY_TIMEOUT_S))
 
     def call(self,args,cwd,mutating=False,timeout=None):
         output=self._output(args,cwd,mutating,timeout)
@@ -138,7 +140,13 @@ class Paseo:
         return agent_id(value.get('agentId'))
 
     def inspect(self,bid,cwd):
-        value=self.snapshot(bid,cwd)
+        """All commands of one status check share one short deadline."""
+        deadline=time.monotonic()+QUERY_TIMEOUT_S
+        def left():
+            value=deadline-time.monotonic()
+            if value<=0:raise QueryTimeout('Paseo status check timed out')
+            return value
+        value=self.snapshot(bid,cwd,left())
         state=self.snapshot_state(value)
         if state=='needs_user':
             view={'state':state,'reason':'agent_error_archived_or_permission'}
@@ -147,17 +155,17 @@ class Paseo:
             return view
         if state!='idle':return {'state':'running'}
         # Idle needs an independent wait and fresh snapshot; running never waits.
-        terminal=self.call(['wait',agent_id(bid),'--timeout','1s','--json'],cwd)
+        terminal=self.call(['wait',agent_id(bid),'--timeout','1s','--json'],cwd,timeout=left())
         if type(terminal) is not dict or terminal.get('agentId')!=bid or terminal.get('status') not in {'idle','timeout','permission','error'}:
             raise ProtocolError('Paseo wait response does not match known agent')
         if terminal['status'] in {'permission','error'}:
             return {'state':'needs_user','reason':'agent_error_archived_or_permission'}
         if terminal['status']=='timeout':return {'state':'running'}
-        state=self.snapshot_state(self.snapshot(bid,cwd))
+        state=self.snapshot_state(self.snapshot(bid,cwd,left()))
         return {'state':'terminal','status':'idle'} if state=='idle' else {'state':state}
 
-    def snapshot(self,bid,cwd):
-        value=self.call(['inspect',agent_id(bid),'--json'],cwd)
+    def snapshot(self,bid,cwd,timeout=None):
+        value=self.call(['inspect',agent_id(bid),'--json'],cwd,timeout=timeout)
         if (type(value) is not dict or value.get('Id')!=bid or type(value.get('Cwd')) is not str or
                 Path(value['Cwd']).expanduser().resolve()!=Path(cwd).resolve() or
                 value.get('Status') not in {'running','idle','error','initializing','starting','stopped','closed'} or

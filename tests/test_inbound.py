@@ -100,6 +100,9 @@ class InboundTests(unittest.TestCase):
 
     def new_engine(self):return inbound.Engine(self.store,self.conf,self.ds,self.paseo,self.worktrees,self.sender,'ou_bot')
     def accept(self,**changes):return self.engine.ingest(event(**changes))
+    def advance_due(self,record):
+        """Advance as if the pause after a failed status query were over."""
+        return self.engine.advance(self.engine.save(record,query_retry_at=0))
     def deep(self,**changes):
         self.ds.value=decision(decision='escalate',answer=None)
         record=self.accept(**changes);return self.engine.advance(record)
@@ -271,7 +274,7 @@ class InboundTests(unittest.TestCase):
             self.assertEqual(record['data']['status'],'gpt_running');self.assertEqual(record['data']['query_failure_count'],1)
             self.assertIn('query_last_failure_at',record['data']);self.assertNotIn('final_intent',record['data'])
             self.assertEqual(len(self.replies),1)
-            record=self.engine.advance(record)
+            record=self.advance_due(record)
         self.assertEqual(record['data']['status'],'completed');self.assertEqual(record['data']['query_failure_count'],0)
         self.assertIn('Synthetic inspection result',self.replies[-1][2]);self.assertEqual(len(self.replies),2)
         self.engine.advance(record);self.assertEqual(len(self.replies),2)
@@ -283,7 +286,7 @@ class InboundTests(unittest.TestCase):
             record=self.engine.advance(record)
             self.assertEqual(record['data']['status'],'outcome_unknown');self.assertEqual(record['data']['query_failure_count'],1)
             self.assertNotIn('final_intent',record['data']);self.assertIn('launch_acknowledgement_unknown',record['data']['error'])
-            record=self.engine.advance(record)
+            record=self.advance_due(record)
         self.assertEqual(record['data']['status'],'gpt_running');self.assertEqual(record['data']['query_failure_count'],0)
         done=self.engine.advance(record);self.assertEqual(done['data']['status'],'completed')
         self.assertEqual(len(self.replies),2);self.assertEqual(sum(c[0]=='run' for c in self.paseo.calls),1)
@@ -292,7 +295,7 @@ class InboundTests(unittest.TestCase):
         record=self.deep()
         with patch.object(self.paseo,'inspect',side_effect=QueryError('temporary read failure')):
             for count in range(1,11):
-                record=self.engine.advance(record)
+                record=self.advance_due(record)
                 self.assertEqual(record['data']['query_failure_count'],count)
                 self.assertEqual(len(self.replies),1 if count<10 else 2)
             self.engine.advance(record)

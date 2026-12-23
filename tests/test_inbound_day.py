@@ -14,6 +14,7 @@ import test_inbound as base
 import test_inbound_extended as ext
 from work_assistant import inbound, inbound_day, process
 from work_assistant.hosts import paseo as host_module
+from work_assistant.hosts.base import QueryError, QueryTimeout, TaskRef
 from work_assistant.hosts.paseo import Paseo
 from work_assistant.process import ProcessLaunchError, ProcessResult
 from work_assistant.store import Store
@@ -386,6 +387,171 @@ class ScriptTests(DayCase):
         self.assertNotEqual(result.returncode, 0)
         with self.assertRaises(ProcessLaunchError):
             process.execute([sys.executable,'-c','pass'], '', self.root, cancel=stop)
+
+
+class StatusTests(DayCase):
+    """A stuck or failing status query while a deep task runs."""
+    def setUp(self):
+        super().setUp()
+        self.queries = []
+        self.stuck = True
+        self.failure = ProcessResult(timed_out=True)
+        def command(argv, stdin, **kw):
+            name = argv[1]
+            if name in ('inspect','logs','ls'):
+                self.queries.append((name, kw['timeout']))
+                if self.stuck:
+                    time.sleep(kw['timeout'] if self.failure.timed_out and kw['timeout'] <= 1 else 0)
+                    return self.failure
+            if name == 'inspect':
+                return ProcessResult(dumps(dict(Id='agent_fixture',Cwd=self.cwd,Status='running',PendingPermissions=[])))
+            return ProcessResult('[Read] x' if name == 'logs' else '[]')
+        self.paseo = Paseo(self.engine.settings, command)
+        self.engine = self.new_engine()
+
+    def running(self, status='gpt_running', **changes):
+        r = self.engine.acknowledge(self.accept(**ext.GROUP, message_id='om_running'))
+        self.cwd = str(self.folder())
+        if status == 'gpt_running':
+            changes['agent_id'] = 'agent_fixture'
+        else:
+            changes['launch_intent'] = {'at': inbound.now()}
+        return self.engine.save(r, status=status, cwd=self.cwd, gpt_unresolved=True, **changes)
+
+    def assert_undecided(self, r, status='gpt_running'):
+        data = self.store.get(r['id'])['data']
+        self.assertEqual((data['status'], data['gpt_unresolved']), (status, True))
+        self.assertNotIn('final_intent', data)
+        self.assertNotIn('diagnostic_final', data)
+        self.assertFalse(data.get('query_failure_count'))
+        self.assertFalse([x for x in self.replies if r['id'] in x[0] and x[0].endswith(':final')])
+        return data
+
+    def at(self, r, clock):
+        with patch.object(inbound.time, 'time', return_value=clock):
+            return self.engine.advance(self.store.get(r['id']))
+
+    def test_hung_status_query_barely_delays_other_answers(self):
+        self.answering_guest()
+        r = self.running()
+        sent, took = {}, {}
+        def script(incoming):
+            for row in self.engine.records():
+                mid = row['data']['event']['message_id']
+                if row['data']['status'] == 'completed' and mid in sent:
+                    took.setdefault(mid, time.monotonic()-sent[mid])
+            if len(sent) < 4 and self.queries and len(took) == len(sent):
+                sent['om_day'+str(len(sent))] = time.monotonic()
+                incoming(self.guest(len(sent)-1))
+            return len(took) < 4
+        with patch.object(host_module, 'QUERY_TIMEOUT_S', 1):
+            self.listen(script)
+        self.assertLess(max(took.values()), 5)
+        self.assertLessEqual(len(self.queries), 2)  # The next attempt waits for its backoff.
+        self.assert_undecided(r)
+
+    def test_timeouts_back_off_without_deciding_then_resume(self):
+        for status in ('gpt_running','outcome_unknown'):
+            with self.subTest(status=status):
+                self.store.db.execute('DELETE FROM records')
+                self.queries.clear()
+                self.replies.clear()
+                self.stuck = True
+                r = self.running(status)
+                clock = time.time()
+                r = self.at(r, clock)
+                self.assertEqual(len(self.queries), 1)
+                r = self.at(r, clock+inbound.QUERY_BACKOFF[0]-1)
+                self.assertEqual(len(self.queries), 1)
+                # Long after the launch settle time, still only timeouts.
+                for i in range(1, 31):
+                    r = self.at(r, clock+i*1000)
+                self.assertEqual(len(self.queries), 31)
+                self.assertTrue(all(timeout <= host_module.QUERY_TIMEOUT_S for _, timeout in self.queries))
+                self.assert_undecided(r, status)
+                self.stuck = False
+                if status == 'gpt_running':
+                    r = self.at(r, clock+40000)
+                    self.assertEqual(self.assert_undecided(r)['agent_observation'], {'state':'running'})
+                    self.assertEqual((r['data']['query_retries'], r['data']['query_retry_at']), (0, 0))
+
+    def test_failing_tool_logs_never_starve_the_status_check(self):
+        for failure in (ProcessResult(timed_out=True), ProcessResult(returncode=1)):
+            with self.subTest(timed_out=failure.timed_out):
+                self.store.db.execute('DELETE FROM records')
+                self.queries.clear()
+                self.stuck = False
+                process, clock = self.paseo.process, time.time()
+                def command(argv, stdin, **kw):
+                    if argv[1] == 'logs':
+                        self.queries.append(('logs', kw['timeout']))
+                        return failure
+                    return process(argv, stdin, **kw)
+                with patch.object(self.paseo, 'process', command):
+                    r = self.running()
+                    # Each turn is late enough for a progress update and any pause.
+                    for i in range(1, 7):
+                        before = len(self.queries)
+                        r = self.at(r, clock+i*130)
+                        if i == 1:
+                            self.assertEqual(len(self.queries)-before, 1)
+                self.assertGreaterEqual(sum(name == 'inspect' for name, _ in self.queries), 5)
+                self.assert_undecided(r)
+
+    def test_a_timeout_neither_adds_to_nor_clears_other_failures(self):
+        self.failure = ProcessResult(returncode=1)
+        r = self.running()
+        clock = time.time()
+        step = max(inbound.QUERY_BACKOFF)+1
+        # The card has expired, so each turn makes one query.
+        r = self.engine.save(r, progress_stopped=True)
+        for i in range(inbound.MAX_QUERY_FAILURES-1):
+            r = self.at(r, clock+i*step)
+        self.failure = ProcessResult(timed_out=True)
+        for i in range(10, 20):
+            r = self.at(r, clock+i*step)
+        self.assertEqual((r['data']['status'], r['data']['query_failure_count']), ('gpt_running', inbound.MAX_QUERY_FAILURES-1))
+        self.failure = ProcessResult(returncode=1)
+        r = self.at(r, clock+20*step)
+        self.assertTrue(r['data']['diagnostic_final'])
+        self.assertTrue(r['data']['gpt_unresolved'])
+        # The lookup that may release the slot later also backs off.
+        self.failure = ProcessResult(timed_out=True)
+        r = self.engine.save(r, status='outcome_unknown', agent_id=None, launch_intent={'at': inbound.now()})
+        count = len(self.queries)
+        for offset in (0, 1, 2):
+            r = self.at(r, clock+21*step+offset)
+        self.assertEqual(len(self.queries), count+1)
+        self.assertTrue(r['data']['gpt_unresolved'])
+
+    def test_one_status_check_shares_one_deadline(self):
+        self.cwd = str(self.root)
+        clock = [100]
+        def command(argv, stdin, **kw):
+            self.queries.append(kw['timeout'])
+            clock[0] += 4
+            if argv[1] == 'wait':
+                return ProcessResult(dumps(dict(agentId='agent_fixture', status='idle')))
+            return ProcessResult(dumps(dict(Id='agent_fixture',Cwd=self.cwd,Status='idle',PendingPermissions=[])))
+        cli = Paseo(self.engine.settings, command)
+        with patch.object(host_module.time, 'monotonic', side_effect=lambda: clock[0]):
+            self.assertEqual(cli.inspect('agent_fixture', self.cwd)['state'], 'terminal')
+            self.assertEqual(self.queries, [10, 6, 2])
+            clock[0] += 1
+            def slow(argv, stdin, **kw):
+                result = command(argv, stdin, **kw)
+                clock[0] += 7
+                return result
+            cli.process = slow
+            with self.assertRaises(QueryTimeout):
+                cli.inspect('agent_fixture', self.cwd)
+
+    def test_timeout_is_still_a_timeout_when_macos_refuses_the_group_kill(self):
+        # killpg gives EPERM on macOS when the group's only member has already exited.
+        with patch.object(process.os, 'killpg', side_effect=PermissionError):
+            result = process.execute([sys.executable,'-c','import time;time.sleep(30)'], '', self.root, timeout=.2)
+        self.assertTrue(result.timed_out)
+        self.assertNotEqual(result.returncode, 0)
 
 
 class BoundTests(DayCase):
