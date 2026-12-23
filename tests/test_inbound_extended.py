@@ -344,32 +344,195 @@ class InboundExtended(unittest.TestCase):
         self.popen = popen.start()
         self.addCleanup(popen.stop)
 
+    def test_strip_signature(self):
+        core = '来自示例用户的 AI 助理'
+        signature = '  —— ' + core + '  '
+        for prefix in ('—— ', '-- ', '–', '― ', '', '  — - '):
+            with self.subTest(prefix=prefix):
+                line = prefix + core + '  '
+                self.assertEqual(inbound.strip_signature('回答。\n\n' + line + '\n', signature), '回答。')
+                self.assertEqual(inbound.strip_signature('首行\r\n' + line + '\r\n尾行', signature), '首行\r\n尾行')
+        for dashes in ('——', '-', '–––', '――――'):
+            self.assertEqual(inbound.strip_signature('首行\n回答。 ' + dashes + ' ' + core + '\n\n', signature),
+                             '首行\n回答。')
+        self.assertEqual(inbound.strip_signature(signature + '\n答复\n' + core + '\n-- ' + core, signature), '答复')
+        self.assertEqual(inbound.strip_signature('答复—— A.[B]+', 'A.[B]+'), '答复')
+        for text in ('他说回复要写"' + core + '"', '答复 ' + core, '原样\n\n'):
+            self.assertEqual(inbound.strip_signature(text, signature), text)
+        for missing in (None, False, 12, [], '', '  ', '—— –-'):
+            self.assertEqual(inbound.strip_signature(signature, missing), signature)
+
+    def test_strip_signature_variants_and_idempotence(self):
+        core = '来自示例用户的 AI 助理'
+        sig = '—— ' + core
+        mention = '他说要写"' + core + '"'
+        cases = [
+            (sig + ' ' + sig, ''), (sig + sig, ''), ('答复' + sig + '。', '答复'),
+            ('答复' + sig + '\n尾行', '答复\n尾行'),
+            ('首行\r\n答复' + sig.replace(' ', '') + '！\r\n尾行', '首行\r\n答复\r\n尾行'),
+            ('答复' + sig + '。下一句' + sig + '.', '答复下一句'),
+            ('答复—— 来自' + sig + '示例用户的 AI 助理', '答复'),
+            ('前文\n> ' + sig + ' ' + sig + '\n后文', '前文\n后文'),
+            ('>\r\n' + mention + '\n\n', '>\r\n' + mention + '\n\n'),
+            (mention, mention),
+        ]
+        partial = sig.replace('AI 助理', '**AI 助理**')
+        for wrapped in (
+                '> ' + sig, '**' + sig + '**', '（' + sig + '）', '－－ ' + core, '⸺ ' + core,
+                '⸻ ' + core, '【' + core + '．】', '(_`' + core + '!`_)', core.replace(' ', ''),
+                '—— *' + core + '*', '—— **' + core + '**', '—— _' + core + '_', '—— `' + core + '`',
+                '—— （' + core + '）', '—— 【' + core + '】', '> —— *' + core + '*', '**' + sig + '**。',
+                partial, '「“#' + core.replace('用户', '用－…；;~～户') + '”"\'」',
+                '# ⸻ ~ ' + sig + sig + '；…'):
+            cases.append(('首行\r\n' + wrapped + '\r\n尾行', '首行\r\n尾行'))
+        for signoff in (partial, '—— **' + core + '**', '—— 「' + core + '」', '—— 【' + core + '】',
+                        '—— “' + core + '”', '—— （' + core + '）', '—— "' + core + '"',
+                        '—— `' + core + '`', '—— _' + core + '_', '—— (' + core + ')'):
+            cases.append(('答复' + signoff + '；下文', '答复下文'))
+        for unchanged in ('他说要写 **' + core + '**', '答复\r\n# —— **其他**。\r\n…\n\n', '—— #；~'):
+            cases.append((unchanged, unchanged))
+        for text, expected in cases:
+            with self.subTest(text=text):
+                result = inbound.strip_signature(text, sig)
+                self.assertEqual(result, expected)
+                self.assertEqual(inbound.strip_signature(result, sig), result)
+
+    def test_signature_normalizes_config_for_whole_lines_only(self):
+        self.assertEqual(inbound.strip_signature('开头\n示例用户\n结尾', '—— 示*例；用-户'), '开头\n结尾')
+        self.assertEqual(inbound.strip_signature('开头\n——\n结尾', '—— **'), '开头\n——\n结尾')
+
+    def test_guest_card_note_rejects_urls(self):
+        for note in ('说明见 https://x.example', 'HTTP://x'):
+            with self.subTest(note=note), patch.dict(self.options, guest_card_note=note):
+                with self.assertRaisesRegex(ValueError, 'guest_card_note.*URL'):
+                    self.new_engine()
+
+    def test_processing_error_by_sender(self):
+        owner = self.accept()
+        self.engine.processing_error(owner, RuntimeError('fixture'))
+        self.assertEqual(self.replies[-1][2], '处理遇到问题，请检查本地记录 ' + owner['id'] + '；未重新派发或重发操作。')
+        for kind in ('user', 'bot'):
+            with self.subTest(kind=kind):
+                r = self.accept(**GROUP, sender_id='ou_other', sender_type=kind, message_id='om_error_' + kind)
+                done = self.engine.processing_error(r, RuntimeError('fixture'))
+                self.assertEqual(done['data']['status'], 'needs_user')
+                reply = self.replies[-1][2]
+                self.assertNotIn(r['id'], reply)
+                self.assertEqual(json.loads(reply)['elements'][-1]['text']['content'], guest.FAILURES['generic'][1])
+
+    def test_owner_final_strips_signature_before_freeze(self):
+        signature = '—— 来自示例用户的 AI 助理'
+        self.conf['publisher']['card_signature'] = signature
+        for i, (text, expected) in enumerate([('回答。\n\n' + signature, '回答。'), (signature, '未取得可显示的回答。')]):
+            r = self.accept(message_id='om_text' + str(i))
+            done = self.engine.final(r, text)
+            raw = (self.store.root / 'inbound' / r['id'] / 'final.txt').read_bytes()
+            self.assertEqual(raw, expected.encode())
+            self.assertEqual(done['data']['final_text_hash'], digest(raw))
+            self.assertEqual(self.replies[-1][2], expected)
+        self.ds.value = base.decision(answer='快速答复。' + signature)
+        self.engine.advance(self.accept(message_id='om_quick'))
+        elements = json.loads(self.replies[-1][2])['elements']
+        self.assertEqual(elements[0]['elements'][0]['content'], '未查询项目状态 · 未执行操作')
+        self.assertEqual(elements[-1]['text']['content'], '快速答复。')
+
+    def test_owner_text_fallback_without_note(self):
+        body = 'https://example.invalid/guide'
+        for i, note in enumerate((None, '', '   ')):
+            r = self.accept(message_id='om_url' + str(i))
+            self.engine.final(r, body, title='示例', note=note)
+            self.assertEqual(self.replies[-1][2], '【示例】\n\n' + body)
+            elements = json.loads(self.engine.card('示例', note, '回答'))['elements']
+            self.assertEqual([e['tag'] for e in elements], ['div'])
+
+    def test_guest_final_note_and_signature(self):
+        signature = '—— 来自示例用户的 AI 助理'
+        self.conf['publisher']['card_signature'] = signature
+        self.options['guest_project_label'] = '示例项目'
+        cases = [(None, False, ''), (' 示例说明 ', False, '示例说明'),
+                 ('', True, '部分图片未能读取'), ('示例说明', True, '示例说明 · 部分图片未能读取')]
+        for i, (note, missing, expected) in enumerate(cases):
+            with self.subTest(note=note, missing=missing):
+                if note is not None:
+                    self.options['guest_card_note'] = note
+                self.engine = self.new_engine()
+                r = self.accept(**GROUP, sender_id='ou_other', message_id='om_guest' + str(i))
+                if missing:
+                    r = self.engine.save(r, image_errors=['missing'])
+                done = self.engine.final(r, '回答。\n\n' + signature)
+                raw = (self.store.root / 'inbound' / r['id'] / 'final.json').read_bytes()
+                self.assertEqual(done['data']['final_text_hash'], digest(raw))
+                self.assertEqual(self.replies[-1][2], raw.decode())
+                elements = json.loads(raw)['elements']
+                self.assertEqual([e['tag'] for e in elements], ['note', 'hr', 'div'] if expected else ['div'])
+                if expected:
+                    self.assertEqual(elements[0]['elements'][0]['content'], expected)
+                self.assertEqual(elements[-1]['text']['content'], '回答。')
+                self.assertNotIn('示例项目', raw.decode())
+
+    def test_context_signature_after_raw_digest(self):
+        signature = '—— 示例 @name <at>'
+        self.conf['publisher']['card_signature'] = signature
+        r = self.accept(**GROUP, sender_id='ou_other', thread_id='omt_topic',
+                        reply_to='om_parent', root_id='om_root')
+        folder = self.store.root / 'inbound' / r['id']
+        raw = ('原文 @name\n' + signature).encode()
+        for field in ('reply_to', 'root_id'):
+            (folder / (field + '.txt')).write_bytes(raw)
+        r = self.engine.save(r, context_sources=dict(reply_to=digest(raw), root_id=digest(raw)))
+        self.assertEqual(self.engine.context_block(r), '<context>\nreply_to 原文 ＠name\nroot_id 原文 ＠name\n</context>')
+        self.assertEqual((folder / 'reply_to.txt').read_bytes(), raw)
+        (folder / 'root_id.txt').write_bytes('原文 @name'.encode())
+        with self.assertRaisesRegex(inbound.ProtocolError, 'changed context artifact'):
+            self.engine.context_block(r)
+
+    def test_frozen_reply_replays_without_stripping(self):
+        r = self.accept()
+        signature = '—— 来自示例用户的 AI 助理'
+        text = '旧答复\n' + signature
+        with patch.object(self.engine, 'reply', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.final(r, text)
+        self.conf['publisher']['card_signature'] = signature
+        done = self.new_engine().advance(self.store.get(r['id']))
+        self.assertEqual(self.replies[-1][2], text)
+        self.assertEqual(done['data']['final_text_hash'], digest(text.encode()))
+
     def test_guest_label_defaults_and_spacing(self):
         cases = [
-            ({}, '你是工作助理', '只读访问配置的项目。', '只读项目'),
-            (dict(guest_owner_label='  ', guest_project_label=''), '你是工作助理', '只读访问配置的项目。', '只读项目'),
-            (dict(guest_owner_label=' Alex '), '你是 Alex 的工作助理', '只读访问配置的项目。', '只读项目'),
-            (dict(guest_owner_label='小明', guest_project_label=' Atlas 项目 '),
-             '你是小明的工作助理', '只读访问 Atlas 项目。', '只读 Atlas 项目'),
-            (dict(guest_owner_label='7', guest_project_label='示例项目'),
-             '你是 7 的工作助理', '只读访问示例项目。', '只读示例项目'),
+            ({}, '你是工作助理', '查阅资料后作答。'),
+            (dict(guest_owner_label='  ', guest_project_label=''), '你是工作助理', '查阅资料后作答。'),
+            (dict(guest_owner_label=' Alex '), '你是 Alex 的工作助理', '查阅资料后作答。'),
+            (dict(guest_owner_label='小明', guest_project_label=' Atlas 项目 '), '你是小明的工作助理', '查阅 Atlas 项目的资料后作答。'),
+            (dict(guest_owner_label='7', guest_project_label='示例项目'), '你是 7 的工作助理', '查阅示例项目的资料后作答。'),
+            (dict(guest_project_label='Atlas'), '你是工作助理', '查阅 Atlas 的资料后作答。'),
         ]
-        for settings, role, access, note in cases:
+        for settings, role, access in cases:
             with self.subTest(settings=settings):
                 guest.validate(settings)
                 prompt = guest.system_prompt(settings)
-                self.assertTrue(prompt.startswith(role + '，正在飞书群里回复非本人的群成员。只能通过 project 工具' + access))
-                self.assertEqual(guest.card_note(settings), note + ' · 未执行操作')
+                self.assertTrue(prompt.startswith(role + '，正在飞书群里回复非本人的群成员。用 project 工具' + access))
+                self.assertIn('不要提到资料来源', prompt)
+                self.assertIn('不要署名或落款', prompt)
+                self.assertNotIn('引用相对文件路径', prompt)
+                self.assertEqual(guest.card_note(settings), '')
 
     def test_guest_label_validation_and_authority(self):
-        for key in ('guest_owner_label', 'guest_project_label'):
+        for key in ('guest_owner_label', 'guest_project_label', 'guest_card_note'):
             for bad in (None, False, 1, [], 'x'*33, 'a\nb', 'a\n', '\rb', '\x00', '\u2028', '<name', 'name>'):
                 with self.subTest(key=key, bad=bad), patch.dict(self.options, {key: bad}), self.assertRaises(ValueError):
                     self.new_engine()
             with patch.dict(self.options, {key: ' ' + 'x'*32 + ' '}):
                 settings = self.new_engine().settings
                 self.assertEqual(settings[key], 'x'*32)
-                self.assertNotEqual(inbound.settings_hash(settings), inbound.settings_hash(self.engine.settings))
+                if key != 'guest_card_note':
+                    self.assertNotEqual(inbound.settings_hash(settings), inbound.settings_hash(self.engine.settings))
+
+    def test_guest_note_hash_compatibility(self):
+        settings = dict(guest_enabled=True, guest_project_label='示例项目', group_final_delivery='patch')
+        # Round 10 hashed these two authority fields and omitted the delivery choice.
+        expected = digest(dict(guest_enabled=True, guest_project_label='示例项目'))
+        for extra in ({}, {'guest_card_note': ''}, {'guest_card_note': 'x'}):
+            self.assertEqual(inbound.settings_hash(dict(settings, **extra)), expected)
 
     def test_guest_launch_isolated_input_success_history_and_cleanup(self):
         self.fake_runner()
@@ -395,7 +558,7 @@ class InboundExtended(unittest.TestCase):
                          '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
                          '--append-system-prompt', guest.system_prompt(self.engine.settings)])
         self.assertIn('你是 Alex 的工作助理', argv[-1])
-        self.assertIn('只读访问示例项目。', argv[-1])
+        self.assertIn('查阅示例项目的资料后作答。', argv[-1])
         self.assertEqual(guest.TOOLS.split(','), ['mcp__project__list_files', 'mcp__project__read_file',
                                                  'mcp__project__search', 'mcp__project__recent_commits'])
         self.assertTrue(kw['start_new_session'])
@@ -442,7 +605,9 @@ class InboundExtended(unittest.TestCase):
         self.assertEqual(done['data']['status'], 'completed')
         self.assertFalse(run.exists())
         final = self.replies[-1][2]
-        for part in ('＠_user', '＜at', '只读示例项目 · 未执行操作', 'example.invalid', '[REDACTED]'):
+        self.assertEqual([e['tag'] for e in json.loads(final)['elements']], ['div'])
+        self.assertNotIn('示例项目', final)
+        for part in ('＠_user', '＜at', 'example.invalid', '[REDACTED]'):
             self.assertIn(part, final)
         for part in ('@', 'https://', 'token=fixture'):
             self.assertNotIn(part, final)
@@ -466,6 +631,7 @@ class InboundExtended(unittest.TestCase):
         (run / 'stdout').write_text('{"type":"result","subtype":"error","result":"hidden"}')
         self.proc.returncode = 0
         self.assertEqual(self.engine.advance(r)['data']['status'], 'needs_user')
+        self.assertIn('这次没能给出回答，请稍后再试，或联系管理员。', self.replies[-1][2])
         self.assertNotIn('hidden', self.replies[-1][2])
         self.assertEqual(self.engine.advance(queued)['data']['status'], 'guest_running')
         self.assertEqual(self.popen.call_count, 2)
@@ -480,7 +646,7 @@ class InboundExtended(unittest.TestCase):
             done = self.engine.advance(r)
         self.assertEqual([c.args for c in killed.call_args_list], [(123456, signal.SIGTERM), (123456, signal.SIGKILL)])
         self.assertEqual(done['data']['status'], 'needs_user')
-        self.assertIn('处理超时', self.replies[-1][2])
+        self.assertIn('处理超时，请缩小问题范围后再试。', self.replies[-1][2])
 
     def test_recovered_result_and_pid_reuse(self):
         self.fake_runner()

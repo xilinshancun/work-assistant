@@ -62,6 +62,7 @@ config, journal, private history and run directories outside the read root.
   "guest_claude_config_dir": "/Users/example/.claude-guest",
   "guest_model": "example-model",
   "guest_owner_label": "Alex", "guest_project_label": "示例项目",
+  "guest_card_note": "",
   "guest_read_exclude": ["scratch"], "guest_read_deny": [],
   "guest_read_cache_ttl_s": 120, "guest_search_budget_s": 20,
   "guest_timeout_s": 300, "max_inflight_guest": 2,
@@ -74,12 +75,23 @@ config, journal, private history and run directories outside the read root.
 }
 ```
 
-The first five fields enable and configure guests. Set `guest_owner_label`
-to identify the owner in the guest prompt. Set `guest_project_label` to name
-the project in the prompt and on the answer card. Both labels are optional.
-Use 1–32 printable characters after trimming spaces, without line breaks,
-`<` or `>`. Omit or leave a label empty to use generic wording. Keep actual
-labels in private configuration. The labels do not grant access.
+The first five fields enable and configure guests. The optional
+`guest_owner_label` identifies the owner in the guest prompt.
+The prompt includes `guest_project_label` and the model may repeat it in
+replies, so leave it unset if guests should not see the project name.
+Omit or leave either label empty for generic wording.
+The prompt asks the model to answer directly and omit sources, project and
+workspace names, paths, tools and access details.
+
+Set `guest_card_note` to show a short note above the guest answer. By default
+the card shows the answer alone. An omitted or blank note leaves out both
+the note and divider. If any image could not be read, the card still shows
+“部分图片未能读取”, either alone or after the note. The listener rejects
+`guest_card_note` values containing `http://` or `https://` in any letter case.
+
+All three optional fields accept printable strings of up to 32 characters
+after trimming spaces. Line breaks, `<` and `>` are forbidden. Keep actual
+values in private configuration. These fields grant no access.
 
 Numeric values shown are defaults. The journal counts accepted events.
 Excess requests get no reply.
@@ -254,6 +266,16 @@ from the same chat contributes up to 2,000 characters of untrusted text.
 Context images are placeholders only. The listener freezes the text in private
 artifacts with hashes before calling a model. A failed read is recorded in
 `context_errors` and the request continues without a visible warning.
+
+The listener removes signature lines and dash-prefixed sign-offs matching
+`publisher.card_signature` from each new reply before freezing it and from
+quoted context after verifying the raw bytes. When comparing a whole line
+with the signature, it ignores whitespace, markup, dashes and the punctuation
+`。．.!！~～…；;` anywhere in either string. Within a sentence, the signature
+must follow a dash. It can include spaces or emphasis marks. The listener
+repeats these checks until the text stops changing. Replies frozen before
+this change replay byte for byte.
+
 The listener never lists group or topic history. A bot without
 `im:message.group_msg` may get error `230027` when listing history.
 Access to an individual message that did not mention the bot depends on the
@@ -274,8 +296,8 @@ Check provider image support and local retention before enabling intake.
 When DSH runs, it returns only `wa.inbound.v1` with exact `schema,decision,answer,confidence,reason`
 fields. Tool use, malformed JSON, nonfinite/low confidence or failure escalates.
 Questions about project state/files/execution always escalate conservatively.
-Quick answers have a fixed “未查询项目状态/未执行操作” marker; no claims of executed
-work are inferred from them. The listener records the decision before replying.
+Only the owner sees the quick-answer note “未查询项目状态 · 未执行操作”.
+The listener records the decision before replying.
 A deep task follows the configured acknowledgement policy and sends at most one
 final reply to the original chat. Text acknowledgements and separate final replies use
 `messages.send` with stable `inbound:KEY:ack` and `inbound:KEY:final` request IDs.
@@ -372,13 +394,13 @@ temporary local Git repositories/processes. Installed CLI help/source determines
 the documented protocol, but fixtures are not proof of live subscription,
 permissions, final formatting, delegation or message delivery in your tenant.
 
-New quick/deep answer finals use the shared bounded display-only card path:
-a blue “快速回答” / “深度分析” header, a small gray status note, a divider and
-the original answer in `plain_text` (Markdown symbols are not interpreted).
+Quick and deep answers for the owner use the shared display-only card format.
+Each card has a blue “快速回答” / “深度分析” header, a small gray status note,
+a divider and the answer in `plain_text` (Markdown symbols are not interpreted).
 Before freezing, the card must pass the existing card validator and 16 KiB UTF-8
 file limit. For owner replies outside card mode, unsupported content (such as a bare HTTP URL) or JSON expansion above
 that limit falls back to complete text: `【快速回答/深度分析】`, the status on its
-own line, a blank line, then the unchanged answer. Nothing is truncated; a text
+own line if present, a blank line, then the answer. Nothing is truncated. A text
 payload that also exceeds the shared limit is rejected before freezing or send
 intent. Recovery never reselects the format of this fallback.
 Quick notes state that no project state was queried and no operation executed.
@@ -453,9 +475,11 @@ not receive them.** After verifying the reply, the listener changes the
 progress card to “已回复”. If delivery is uncertain, it tries once to mark
 the card “结果待确认”. Neither update can resend the answer.
 
-The event freezes its delivery choice. Both delivery preferences and the
-tick settings are excluded from the authority hash. Guest, rate and image
-settings affect that hash. Finish pending work before changing them.
+The event freezes its delivery choice. The listener reads `guest_card_note`
+when it builds the final card. Delivery preferences, tick settings and
+`guest_card_note` are excluded from the authority hash. Other guest settings,
+rate limits and image settings affect that hash. Finish pending work before
+changing them.
 
 With `reaction`, a newly accepted group event freezes its `ack_mode` and trusted
 `ack_reaction` (`Get` by default; only `Get`, `OK`, `OnIt`) before classification.

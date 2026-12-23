@@ -50,10 +50,52 @@ def _reply_bytes(text,msg_type):
 def ident(app,message):return 'inbound_'+digest([app,message])[:32]
 
 
+def strip_signature(text, signature):
+    """Remove a configured sign-off without altering unrelated lines or line endings."""
+    if not isinstance(signature, str):
+        return text
+    core = signature.strip().lstrip('—–―- ').strip()
+    if not core:
+        return text
+
+    markup = '>*_`（）()【】「」“”"\'#'
+    dashes = '—–―-－⸺⸻'
+    punctuation = '。．.!！~～…；;'
+    ignored = str.maketrans('', '', markup + dashes + punctuation)
+
+    def comparison(value):
+        return ''.join(value.split()).translate(ignored)
+
+    target = comparison(core)
+    pattern = r'[\s*_`]*'.join(re.escape(c) for c in core if not c.isspace())
+    signoff = re.compile(
+        '[' + re.escape(dashes) + r']{1,4}[\s' + re.escape(markup) + ']*'
+        + pattern + r'[\s*_`）)】」”"]*[' + re.escape(punctuation) + ']?'
+    )
+
+    def clean_line(raw):
+        # Keep the line ending outside the pattern so its whitespace stays intact.
+        line = raw.splitlines()[0]
+        ending = raw[len(line):]
+        while True:
+            if target and comparison(line) == target:
+                return ''
+            remaining = signoff.sub('', line)
+            if remaining == line:
+                return line + ending
+            if not comparison(remaining):
+                return ''
+            line = remaining
+
+    result = ''.join(clean_line(raw) for raw in text.splitlines(keepends=True))
+    return result.rstrip() if result != text else text
+
+
 def settings_hash(settings):
-    # This presentation preference affects only unfrozen ack decisions, not the
-    # event's authority. Existing intents/final plans keep their frozen delivery.
-    return digest({key:value for key,value in settings.items() if key not in {'group_ack_policy','group_final_delivery','ack_reaction','thinking_tick_s','thinking_tick_timeout_s','thinking_max_ticks'}})
+    # Presentation choices do not change authority or rebuild frozen payloads.
+    presentation = {'group_ack_policy', 'group_final_delivery', 'ack_reaction', 'thinking_tick_s',
+                    'thinking_tick_timeout_s', 'thinking_max_ticks', 'guest_card_note'}
+    return digest({key: value for key, value in settings.items() if key not in presentation})
 
 
 def validate(conf,store,enabled=False):
@@ -377,9 +419,12 @@ class Engine:
     def card(title,note,text,multi=True):
         config={'wide_screen_mode':True}
         if multi:config['update_multi']=True
+        elements=[]
+        if note and note.strip():
+            elements.extend([{'tag':'note','elements':[{'tag':'plain_text','content':note}]}, {'tag':'hr'}])
+        elements.append({'tag':'div','text':{'tag':'plain_text','content':text}})
         return dumps({'config':config,'header':{'template':'blue','title':{'tag':'plain_text','content':title}},
-                      'elements':[{'tag':'note','elements':[{'tag':'plain_text','content':note}]},
-                                  {'tag':'hr'},{'tag':'div','text':{'tag':'plain_text','content':text}}]})
+                      'elements':elements})
 
     def guest_slot(self,record):
         rows=[r for r in reversed(self.records()) if r['data'].get('sender_class','owner')!='owner'
@@ -436,6 +481,7 @@ class Engine:
         return self.progress_result(record,kind,seq)
 
     def final(self,record,text,status='completed',title=None,note=None):
+        text=strip_signature(text,self.conf.get('publisher',{}).get('card_signature'))
         data=record['data']
         guest=data.get('sender_class','owner')!='owner'
         card_mode=data.get('ack_mode')=='card' or bool(data.get('thinking_intent'))
@@ -453,9 +499,9 @@ class Engine:
                 if changed==text:break
                 text=changed
             text=re.sub('<at','＜at',text,flags=re.I)
-            if not text.strip():text='未取得可显示的回答。'
+        if not text.strip():text='未取得可显示的回答。'
         if data.get('image_errors'):
-            note=(note or '工作助理')+' · 部分图片未能读取'
+            note=' · '.join(p for p in (note,'部分图片未能读取') if p)
             if not title:title='工作助理'
         if (data.get('group_final_delivery')=='patch' and data.get('progress_head')
                 and not data.get('progress_blocked')):
@@ -469,7 +515,9 @@ class Engine:
                     text=self.card(title,note,'回答包含无法展示的内容，已省略。',card_mode)
                     msg_type='interactive'
                 elif card_mode:raise
-                else:text='【'+title+'】\n'+note+'\n\n'+text
+                else:
+                    note_line='\n'+note if note and note.strip() else ''
+                    text='【'+title+'】'+note_line+'\n\n'+text
             else:text=card;msg_type='interactive'
         return self._frozen_final(record,text,msg_type,status,delivery)
 
@@ -793,7 +841,8 @@ class Engine:
                 raise ProtocolError('invalid context artifact')
             raw=path.read_bytes()
             if digest(raw)!=expected:raise ProtocolError('changed context artifact')
-            text=raw.decode().replace('@','＠').replace('<','＜')
+            text=strip_signature(raw.decode(),self.conf.get('publisher',{}).get('card_signature'))
+            text=text.replace('@','＠').replace('<','＜')
             rows.append(field+' '+text)
         if not rows:return ''
         return '<context>\n'+'\n'.join(rows)+'\n</context>'
@@ -872,6 +921,8 @@ class Engine:
             return record
         status='outcome_unknown' if data['status'] in {'gpt_dispatching','outcome_unknown'} else 'needs_user'
         record=self.save(record,diagnostic_final=True)
+        if data.get('sender_class','owner')!='owner':
+            return self.final(record,inbound_guest.FAILURES['generic'][1],status)
         return self.final(record,'处理遇到问题，请检查本地记录 '+record['id']+'；未重新派发或重发操作。',status)
 
     def cleanup_guest(self,record,reason=None):
