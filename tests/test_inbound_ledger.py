@@ -178,11 +178,27 @@ class LedgerTests(unittest.TestCase):
                 self.export(self.legacy(2,'completed',dict(create_time='1780401600000'),answer='旧答复')['id'][8:16])]
         for apply in (False, True):
             result = self.engine.ledger.rebuild('2026-06-01',apply)
-            self.assertEqual((result['days'],result['legacy'],result['kept']), ({'2026-06-01':1},1,3))
+            self.assertEqual((result['days'],result['legacy'],result['legacy_source_missing'],result['kept']), ({'2026-06-01':1},1,0,3))
             self.assertEqual(written.exists(), not apply)
             self.assertTrue(all(p.read_text() == '旧导出' for p in kept))
         self.assertEqual((written.parent/'_legacy'/written.name).read_text(), '旧导出')
         self.assertEqual(self.engine.ledger.rebuild(apply=True)['kept'], 2)
+
+    def test_rebuild_counts_moved_exports_that_hold_more_than_the_summary(self):
+        self.options['timezone'] = 'UTC'
+        self.engine = self.new_engine()
+        for i in range(5):
+            record = self.legacy(i, 'completed', source=i != 4, answer=None if i == 3 else '旧答复')
+            folder = self.store.root/'inbound'/record['id']
+            if i == 1:
+                (folder/'user.txt').unlink()
+            if i == 2:
+                (folder/'final.txt').write_text('改动过')
+            self.export(record['id'][8:16])
+        for apply in (False, True):
+            result = self.engine.ledger.rebuild(apply=apply)
+            self.assertEqual((result['legacy'],result['legacy_source_missing'],result['kept']), (1,4,0))
+        self.assertEqual(len(list((self.engine.ledger.root/'_legacy').glob('*.txt'))), 5)
 
     def check_status(self, record, status):
         for rebuild in (False, True):

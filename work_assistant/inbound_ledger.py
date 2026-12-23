@@ -208,6 +208,15 @@ class Ledger:
         rows.sort(key=lambda row: (row['time'], row['id']), reverse=True)
         atomic(folder / 'index.json', dumps(rows) + '\n')
 
+    def _incomplete(self, record):
+        """True when an old export holds text that the regenerated file cannot."""
+        try:
+            self.engine._text(record)
+            self.engine.context_block(record)
+            return not self._answer(record)
+        except (KeyError, ValueError, OSError, StopIteration):
+            return True
+
     def rebuild(self, day=None, apply=False):
         if day is not None and date.fromisoformat(day).isoformat() != day:
             raise ValueError('expected YYYY-MM-DD')
@@ -224,8 +233,9 @@ class Ledger:
                and re.fullmatch(r'\d{4}-\d\d-\d\d \d\d-\d\d-\d\d · .* · [a-f0-9]{8}\.txt', p.name)
                and (not day or p.name.startswith(day + ' '))]
         # An export without a regenerated record may be the only copy of its exchange.
-        written = {record['id'][8:16] for records in groups.values() for record, _ in records}
+        written = {record['id'][8:16]: record for records in groups.values() for record, _ in records}
         replaced = [p for p in old if p.stem[-8:] in written]
+        missing = sum(self._incomplete(written[p.stem[-8:]]) for p in replaced)
         if apply:
             for records in groups.values():
                 rows = []
@@ -246,4 +256,4 @@ class Ledger:
                     raise ProtocolError('legacy backup exists')
                 path.rename(dest)
         return dict(applied=apply, days={d:len(v) for d,v in groups.items()},
-                    legacy=len(replaced), kept=len(old) - len(replaced))
+                    legacy=len(replaced) - missing, legacy_source_missing=missing, kept=len(old) - len(replaced))
