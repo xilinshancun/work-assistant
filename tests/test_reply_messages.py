@@ -13,6 +13,16 @@ from work_assistant.process import ProcessResult
 from work_assistant.util import digest, dumps
 
 
+def project_mentions(message):
+    """Convert the expected open ID row into the keyed projection returned by GET."""
+    projection = json.loads(message['body']['content'])
+    row = projection['elements'][0]
+    if row[0]['tag'] == 'at':
+        message['mentions'] = [dict(key='@_user_1', id=row[0]['open_id'], id_type='open_id')]
+        projection['elements'][0] = [dict(tag='at', user_id='@_user_1', user_name='Fixture')]
+        message['body'] = dict(content=dumps(projection))
+
+
 class FakeReplyHTTP(test_messages.FakeHTTP):
     def __init__(self, store, source="om_source"):
         super().__init__(store)
@@ -52,7 +62,10 @@ class FakeReplyHTTP(test_messages.FakeHTTP):
             self.calls.append((method, url, copy.deepcopy(body)))
             if self.get_error:
                 raise self.get_error
-            message = dict(self.reply_messages[path.rsplit('/', 1)[-1]], **self.message_changes)
+            message = dict(self.reply_messages[path.rsplit('/', 1)[-1]])
+            if message['msg_type'] == 'interactive':
+                project_mentions(message)
+            message.update(self.message_changes)
             return {"code": 0, "data": {"items": [message]}}
         return super().__call__(method, url, body, headers)
 

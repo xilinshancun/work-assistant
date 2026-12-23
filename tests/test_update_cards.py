@@ -7,6 +7,7 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 import test_messages
 from test_message_cards import CARD
+from test_reply_messages import project_mentions
 from work_assistant import messages
 from work_assistant.feishu import APIError, AmbiguousError
 from work_assistant.message_cards import card_projection
@@ -52,6 +53,7 @@ class UpdateCardTests(unittest.TestCase):
             message = {"message_id": "om_fixture", "chat_id": "oc_fixture", "msg_type": "interactive", "create_time": str(int(time.time()*1000)),
                        "sender": {"id": "cli_fixture", "id_type": "app_id", "sender_type": "app"},
                        "body": {"content": dumps(card_projection(self.remote))}}
+            project_mentions(message)
             message.update(self.get_changes)
             return {"code": 0, "data": {"items": [message]}}
         return self.transport(method, url, body, headers)
@@ -59,6 +61,29 @@ class UpdateCardTests(unittest.TestCase):
     def update(self, request="update-fixture", action=None, confirm=True):
         return messages.update_card(self.store, self.settings, action or self.original["action_id"], request,
                                     self.card_file, confirm=confirm, transport=self.http)
+
+    def test_verify_mention_before_and_after_patch(self):
+        at = dict(tag='div', text=dict(tag='lark_md', content='<at id=ou_guest1></at>'))
+        with patch.dict(CARD, elements=[at] + CARD['elements']):
+            self.prepare()
+        wrong = [dict(key='@_user_1', id='ou_other', id_type='open_id')]
+        self.get_changes = dict(mentions=wrong)
+        self.assertEqual(self.update('wrong-before')['verification_status'], 'not_updated')
+        self.assertFalse(any(call[0] == 'PATCH' for call in self.calls))
+        self.get_changes = {}
+        send = self.http
+        def change_after_patch(method, *args, **kwargs):
+            response = send(method, *args, **kwargs)
+            if method == 'PATCH':
+                self.get_changes = dict(mentions=wrong)
+            return response
+        self.http = change_after_patch
+        result = self.update('wrong-after')
+        self.assertFalse(result['checks']['content'])
+        self.assertNotEqual(result['status'], 'completed')
+        self.get_changes = {}
+        self.assertEqual(messages.inspect(self.store, self.settings, result['action_id'],
+                                          transport=self.http)['status'], 'completed')
 
     def test_update_patch_only_exact_content_preflight_and_readback_supersedes_original(self):
         self.prepare()

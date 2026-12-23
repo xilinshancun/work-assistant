@@ -25,6 +25,36 @@ PROJECTION = {"title": "Synthetic preview", "elements": [[{"tag": "text", "text"
 
 class CardTests(unittest.TestCase):
     setUp = test_messages.MessageTests.setUp
+    def test_standalone_mention_projection_and_identity(self):
+        card = copy.deepcopy(CARD)
+        at = dict(tag='div', text=dict(tag='lark_md', content='<at id=ou_guest1></at>'))
+        card['elements'].insert(0, at)
+        expected = card_projection(card)
+        self.assertEqual(expected['elements'][0], [dict(tag='at', open_id='ou_guest1')])
+        actual = copy.deepcopy(expected)
+        run = dict(tag='at', user_id='@_user_1', user_name='Displayed')
+        actual['elements'][0] = [run]
+        entry = dict(key='@_user_1', id='ou_guest1', id_type='open_id', name='Different')
+        self.assertTrue(matches_card_projection(card, actual, [entry]))
+        self.assertFalse(matches_card_projection(card, expected, [entry]))
+        for mentions in (None, [], [entry, entry], [dict(entry, id='ou_other')],
+                         [dict(entry, key='wrong')], [dict(entry, id_type='union_id')]):
+            self.assertFalse(matches_card_projection(card, actual, mentions))
+            self.assertTrue(matches_card_projection(CARD, PROJECTION, mentions))
+        for row in ([run, run], [dict(run, user_name=1)], [dict(run, extra=True)], []):
+            actual['elements'][0] = row
+            self.assertFalse(matches_card_projection(card, actual, [entry]))
+
+    def test_mention_only_allowed_in_first_exact_div(self):
+        at = dict(tag='div', text=dict(tag='lark_md', content='<at id=ou_guest1></at>'))
+        for elements in ([CARD['elements'][0], at], [at, at], [dict(at, extra=True)]):
+            with self.assertRaises(ValueError):
+                card_projection(dict(CARD, elements=elements))
+        for content in ('<at id=all></at>', '<at id=ou_></at>', '<at id=ou_guest1></at> extra',
+                        '<at id=ou_guest1></at>\n', '<at id=ou_' + 'a'*201 + '></at>', '<b>'):
+            with self.assertRaises(ValueError):
+                card_projection(dict(CARD, elements=[dict(at, text=dict(at['text'], content=content))]))
+
     def card_send(self, card=None, request="card-fixture-1", confirm=True):
         source = self.root / "card.json"
         source.write_text(json.dumps(CARD if card is None else card))

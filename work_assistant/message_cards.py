@@ -8,6 +8,18 @@ from .daily_import import http_link
 from .util import strict_json
 
 
+def mention_id(element):
+    """Only the exact standalone mention div is a supported Markdown tag."""
+    if type(element) is not dict or element.get('tag') != 'div' or set(element) != {'tag', 'text'}:
+        return None
+    text = element['text']
+    if (type(text) is not dict or set(text) != {'tag', 'content'} or text['tag'] != 'lark_md'
+            or type(text['content']) is not str):
+        return None
+    match = re.fullmatch(r'<at id=(ou_[A-Za-z0-9_-]{1,200})></at>', text['content'])
+    return match[1] if match else None
+
+
 def card_projection(card):
     def fail():
         raise ValueError("unsupported display-only card structure")
@@ -43,7 +55,10 @@ def card_projection(card):
         if type(element) is not dict:
             fail()
         tag = element.get("tag")
-        if tag == "div" and set(element) == {"tag", "text"}:
+        target = mention_id(element) if not rows else None
+        if target:
+            rows.append([{"tag": "at", "open_id": target}])
+        elif tag == "div" and set(element) == {"tag", "text"}:
             rows.append([{"tag": "text", "text": text(element["text"], markdown=True).strip("\n")}])
         elif tag == "hr" and set(element) == {"tag"}:
             rows.append([{"tag": "hr"}])
@@ -72,7 +87,18 @@ def parse_card(raw):
     return card
 
 
-def matches_card_projection(card, content):
+def _matches_mention(actual, mentions, target):
+    if type(actual) is not list or len(actual) != 1 or type(mentions) is not list:
+        return False
+    run = actual[0]
+    if (type(run) is not dict or set(run) != {'tag', 'user_id', 'user_name'} or run['tag'] != 'at'
+            or type(run['user_name']) is not str or type(run['user_id']) is not str or not run['user_id']):
+        return False
+    entries = [m for m in mentions if type(m) is dict and m.get('key') == run['user_id']]
+    return len(entries) == 1 and entries[0].get('id_type') == 'open_id' and entries[0].get('id') == target
+
+
+def matches_card_projection(card, content, mentions=None):
     """Match exact readable rows, allowing Markdown text runs and flattened notes."""
     expected = card_projection(card)
     if (type(content) is not dict or set(content) != {"title", "elements"}
@@ -80,6 +106,10 @@ def matches_card_projection(card, content):
             or len(content["elements"]) != len(expected["elements"])):
         return False
     for source, row, actual in zip(card["elements"], expected["elements"], content["elements"]):
+        if row[0]["tag"] == "at":
+            if not _matches_mention(actual, mentions, row[0]["open_id"]):
+                return False
+            continue
         if actual == row:
             continue
         # GET can split a Markdown paragraph at formatting boundaries. Only
