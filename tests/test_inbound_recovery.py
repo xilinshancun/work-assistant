@@ -225,7 +225,7 @@ class Recovery(unittest.TestCase):
     def test_nested_scheme_owner_mentions_and_guest_card_rejection(self):
         r=self.engine.acknowledge(self.accept(**ext.GROUP))
         self.engine.final(r,'hthttps://tps://x <at user_id="all"> @_all',title='回答',note='状态')
-        body=self.replies[-1][2]
+        body=json.loads(self.replies[-1][2])['elements'][-1]['text']['content']
         for term in ('https://','<at','@_all'):
             self.assertNotIn(term,body)
         self.assertIn('＜at',body)

@@ -133,8 +133,11 @@ CLI 输出 JSON。退出码：0 为 dry-run、已验证完成、群列表完成�
 The same `send` command also accepts `--card-file card.json` instead of `--text-file`.
 It uses the same request ID, locks, durable intent and unknown-outcome rules. The
 bounded v1 format supports a blue title, plain text or balanced bold Markdown,
-dividers, notes and HTTPS URL buttons; callbacks, forms, mentions and bare URLs
-in text are rejected. Maximum source size remains 16 KiB. This does not authorize
+dividers, notes and HTTPS URL buttons. The first element can be a `lark_md`
+div containing only `<at id=ou_example></at>`. GET verification resolves the
+mention key through `mentions` and checks the open ID. Other mention tags,
+callbacks, forms and bare URLs in text are rejected. Maximum source size
+remains 16 KiB. This does not authorize
 sending or updating an existing message by itself.
 
 Message GET returns readable card content, often omitting button URLs and visual

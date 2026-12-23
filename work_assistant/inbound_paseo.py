@@ -8,7 +8,7 @@ from .process import execute, ProcessLaunchError
 from .util import strict_json, digest, dumps, outbound_guard
 
 APP = '/Applications/Paseo.app/Contents/Resources/bin/paseo'
-MAX_RESULT = 64 * 1024
+MAX_RESULT = 256 * 1024  # Up to 20,000 characters, including JSON surrogate pairs.
 
 
 class ProtocolError(ValueError):
@@ -43,7 +43,7 @@ class Paseo:
     def __init__(self, settings, process=execute):
         self.settings = settings; self.process = process; self.argv = settings['paseo_argv']
 
-    def call(self,args,cwd,mutating=False):
+    def _output(self,args,cwd,mutating=False):
         # Remove caller-agent scope so this durable top-level integration does
         # not silently inherit another conversation's workspace/parent linkage.
         from .process import subprocess_environment
@@ -60,7 +60,14 @@ class Paseo:
             raise error('Paseo command incomplete; preserve original label/ID; never repeat run')
         if result.truncated or result.invalid_utf8:
             raise ProtocolError('Paseo returned truncated or invalid UTF-8 structured output')
-        try:return strict_json(result.stdout)
+        return result.stdout
+
+    def tool_logs(self,bid,cwd):
+        return self._output(['logs',agent_id(bid),'--filter','tools','--tail','40'],cwd)
+
+    def call(self,args,cwd,mutating=False):
+        output=self._output(args,cwd,mutating)
+        try:return strict_json(output)
         except (ValueError,TypeError,RecursionError):
             raise ProtocolError('Paseo returned malformed structured output') from None
 
@@ -204,7 +211,7 @@ def read_result(path,key,nonce):
     if (type(value) is not dict or set(value)!={'schema','key','nonce','outcome','answer'} or
             value['schema']!='wa.inbound.result.v1' or value['key']!=key or value['nonce']!=nonce or
             value['outcome'] not in {'answered','needs_user'} or type(value['answer']) is not str or
-            not value['answer'].strip() or len(value['answer'])>4000):
+            not value['answer'].strip() or len(value['answer'])>20000):
         raise ProtocolError('result artifact does not match authorized schema/event')
     outbound_guard(value['answer'])
     return value,digest(raw)

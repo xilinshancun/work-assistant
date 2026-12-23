@@ -34,9 +34,19 @@ workflow can publish; normal test CI never uploads to a registry.
 - Raise the event line limit from 64 KiB to 1 MiB. Skip oversized lines
   and keep listening.
 - Accept image messages and images in posts. Flag unreadable images in replies.
-- Show a thinking card immediately with `group_ack_policy=card`. The answer
-  replaces the verified card by default (`group_final_delivery=patch`). Choose
-  `new_message` for a separate quoted reply.
+- Mention the person who asked in group and topic replies. Set
+  `group_mention_back=false` to opt out. Bots never get a mention.
+- Show a progress card by default in groups and owner DMs. The answer replaces
+  the verified card. Choose `group_final_delivery=new_message` for a separate
+  group reply or `p2p_ack_policy=text` for the previous DM behavior.
+- Show recent steps and elapsed time on progress cards. Long tasks switch to
+  less frequent updates.
+- Accept deep answers up to 20,000 characters and flag shortened replies.
+- Tell people how to correct empty, oversized or unsupported messages.
+- Include quoted cards in follow-up context.
+- Give models the message time, chat type and asker role. Use `timezone` to
+  override the host's local time zone.
+- Keep internal agent and event IDs out of group failure messages.
 - Keep replies and reactions in the original Feishu topic. Verify the topic
   on replies and every card update.
 - Strip configured signature lines and dash-prefixed sign-offs from quoted

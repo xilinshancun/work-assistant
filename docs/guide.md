@@ -269,7 +269,7 @@ reconcile 只发 GET 并记录显式本地决议，不执行远端写入；它�
 
 ## 未知结果与恢复
 
-[飞书入站](inbound.md)默认关闭。参照[通用配置](../examples/config.inbound.example.json)开启后，用前台命令接收本人私聊和允许群内的 @ 消息。本人的问题可由 DS 快答或交给 Paseo GPT 深度处理。回复不会 @ 任何人。
+[飞书入站](inbound.md)默认关闭。参照[通用配置](../examples/config.inbound.example.json)开启后，用前台命令接收本人私聊和允许群内的 @ 消息。本人的问题可由 DS 快答或交给 Paseo GPT 深度处理。助理默认在群里 @ 提问人，不会 @ 机器人。
 
 访客问答仅支持 macOS，需有 `sandbox-exec` 并安装、登录 Claude Code。单独启用后，其他群成员和机器人也可 @ 助理，只读查询 `guest_read_root` 指定的目录。`project_id` 的授权不覆盖该目录。启用前请确认群成员可以查看基于该目录的答复，并核对访客沙箱范围。
 

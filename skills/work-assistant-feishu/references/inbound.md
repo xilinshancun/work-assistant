@@ -13,7 +13,11 @@ python3 -m work_assistant.inbound inspect "$EVENT_ID" --config "$WA_CONFIG"
 
 用户要求启动监听且已完成配置时，运行 `python3 -m work_assistant.inbound run --config "$WA_CONFIG"`。复用同一实例与状态目录。仅在前台监听停止后执行 `inspect`。入站答复不授予对外投递日报的权限。
 
-设置 `group_ack_policy=card` 后，助理在群里立即回复“正在思考”卡片。默认用 `group_final_delivery=patch` 将已核验的卡片原地更新为答案，选 `new_message` 则另发引用回复。话题内的回复和表情跟随原消息，回读答复和每次卡片更新时核对话题。
+默认在本人私聊和群里发送进度卡，显示耗时和最近步骤，再原地更新为答案。群内卡片引用原消息并 @ 提问人，话题内提问就在话题内答复。回读时核对提问人和话题。助理不会 @ 机器人。设 `group_mention_back=false` 可关闭自动 @ 提问人。
+
+群内另发引用答复用 `group_final_delivery=new_message`。保留群内主聊天位置用默认的 `group_ack_policy=card`，选 `thread` 会为主聊天中的深度任务开启话题。私聊如需单独的文字回执，设 `p2p_ack_policy=text`。
+
+可引用答案卡继续提问。问题为空、超过 8000 字或消息类型不支持时，符合接收条件的提问人会收到修改提示。长答截断时卡片会注明。
 
 助理从引用内容和新答复中移除配置的签名。访客提示词要求直接作答，省略来源、项目名、路径、工具和权限。访客卡片默认无备注，可用 `guest_card_note` 添加不含链接的说明。
 

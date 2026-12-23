@@ -27,7 +27,7 @@
 | Codex + Claude Code | 两种执行器、相反提供商独立审查 | DSH 可选；审查判断不等于科学复现 |
 | 飞书自建应用 + HTTP 或官方 lark-cli | 原生文档、摘要卡片、journal、回读与恢复 | 需要自己的应用权限和目的地；不提供共享机器人 |
 | 官方 lark-cli + 用户授权 | 显式本人身份发送、本人发送方核验 | 需额外 OAuth scope；user 卡片不支持原位 update-card |
-| DSH / Paseo / lark-cli + 入站配置。访客问答仅支持 macOS，另需 `sandbox-exec` 和已安装并登录的 Claude Code | 本人私聊和允许群内的 @ 消息，支持文本、富文本、图片和进度卡片 | 默认关闭。单独开启访客后，其他群成员和机器人可只读查询 `guest_read_root` 指定的目录。`project_id` 的授权不覆盖该目录。回复不 @ 任何人。详见 [入站配置](inbound.md) |
+| DSH / Paseo / lark-cli + 入站配置。访客问答仅支持 macOS，另需 `sandbox-exec` 和已安装并登录的 Claude Code | 本人私聊和允许群内的 @ 消息，支持文本、富文本、图片和进度卡片 | 默认关闭。单独开启访客后，其他群成员和机器人可只读查询 `guest_read_root` 指定的目录。`project_id` 的授权不覆盖该目录。默认在群里 @ 提问人，不会 @ 机器人。详见 [入站配置](inbound.md) |
 
 `--routing auto` 是默认值，单独使用 `--provider` 仍不跳过 DSH → Codex planner。显式 `--routing direct` 要求指定执行器，省去分类调用，但不省去授权或执行隔离检查；不会给任务添加 grant。`doctor` 的 `workflows.ask.paths` 分别列出两种方式，Claude-only 显示 `direct_only`，不是 auto 可用。`local_checks_passed` 和 `direct_only` 均不证明已登录、模型可用或服务端权限通过。详见[执行方式](routing.md)。
 

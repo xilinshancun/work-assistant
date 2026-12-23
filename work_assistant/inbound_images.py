@@ -141,6 +141,22 @@ def context_text(source):
                     parts.append(item['text'])
             rows.append(''.join(parts))
         text = '\n'.join(rows)
+    elif kind == 'interactive':
+        rows = [body.get('title', '')]
+        for row in body['elements']:
+            if not isinstance(row, list) or any(r.get('tag') in ('hr', 'button') for r in row):
+                continue
+            parts = []
+            for run in row:
+                if run.get('tag') == 'at':
+                    parts.append('@' + run.get('user_name', ''))
+                elif run.get('tag') == 'text':
+                    parts.append(run['text'])
+                elif run.get('tag') == 'note':
+                    parts.extend(e['text'] for e in run['elements'] if e.get('tag') == 'text')
+            if parts:
+                rows.append(''.join(parts))
+        text = '\n'.join(rows)
     elif kind == 'image':
         text = '[图片]'
     else:

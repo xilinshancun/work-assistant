@@ -78,7 +78,9 @@ The read root cannot equal, contain or sit inside the `guest-runs` directory.
   "max_images": 4, "max_image_bytes": 10485760,
   "image_budget_s": 60, "guest_max_image_total_bytes": 15728640,
   "group_ack_policy": "card", "group_final_delivery": "patch",
-  "thinking_tick_s": 15, "thinking_max_ticks": 40, "thinking_tick_timeout_s": 15
+  "group_mention_back": true, "p2p_ack_policy": "card",
+  "thinking_tick_s": 15, "thinking_max_ticks": 40, "thinking_tick_timeout_s": 15,
+  "thinking_slow_tick_s": 60, "thinking_total_ticks": 160
 }
 ```
 
@@ -90,10 +92,10 @@ Omit or leave either label empty for generic wording.
 The prompt asks the model to answer directly and omit sources, project and
 workspace names, paths, tools and access details.
 
-Set `guest_card_note` to show a short note above the guest answer. By default
-the card shows the answer alone. An omitted or blank note leaves out both
-the note and divider. If any image could not be read, the card still shows
-“部分图片未能读取”, either alone or after the note. The listener rejects
+Set `guest_card_note` to show a short note above the guest answer. An omitted
+or blank value leaves out the note and divider unless the listener needs to
+flag missing images (“部分图片未能读取”) or a shortened answer (“内容较长，已截断”).
+The listener rejects
 `guest_card_note` values containing `http://` or `https://` in any letter case.
 
 All three optional fields accept printable strings of up to 32 characters
@@ -227,7 +229,9 @@ their chat ID. Labels never grant access.
 
 For a searchable copy, set `group_history_dir` to a private directory you own
 (mode 0700), outside the source repository. Each verified group reply produces
-one 0600 text file with sender class, question and answer, including guests. DMs stay out of this directory.
+one 0600 text file with the sender class, question and displayed answer, including
+guest exchanges. The export omits the mention and marks shortened answers
+with “已截断”. It excludes DMs and notices.
 A local file error cannot trigger a second send. Keep the original journal for
 delivery status and recovery.
 
@@ -260,8 +264,18 @@ Events are flattened JSON lines. `content` is already human-readable text, not
 another JSON envelope. `message_id` (not event_id) plus configured App ID supplies
 the durable deduplication key. Mentions use `mentions[].id`, never display names.
 Only a user with the configured owner's open_id can send a DM. Group senders
-can be users, bots or apps. Self, unsupported types, stale or future messages,
-malformed events and unauthorized senders receive no reply. Ignored records retain minimal metadata, and malformed
+can be users, bots or apps. The listener ignores
+its own messages, unauthorized senders, malformed events and messages outside
+the configured time window.
+
+If an authorized person sends an unsupported message type, more than 8,000
+characters or an empty question after the mention is removed, the listener
+quotes the message once with instructions for correcting it. This notice
+uses its own durable request ID `inbound:KEY:notice` and counts toward the
+sender's rate limit. It starts no classifier or model. Bots, rate-limited
+senders and messages with future timestamps never receive these notices.
+
+Ignored records retain minimal metadata, and malformed
 records only a line hash/reason; unrelated message text is not copied. Accepted
 text is saved to a private 0600 artifact and referred to by hash. Unknown fields
 cannot change project, recipients, providers or authority.
@@ -281,7 +295,9 @@ inside a topic with a `thread_id`. Outside topics it records
 gets one GET, skipping duplicates and the triggering message itself.
 These reads share the image collection budget. Each readable, undeleted message
 from the same chat contributes up to 2,000 characters of untrusted text.
-Context images are placeholders only. The listener freezes the text in private
+Quoted cards contribute the title, text, mentions as `@name` and notes in
+display order. The listener skips dividers and buttons. A card can supply
+context but cannot start a model run. Context images are placeholders only. The listener freezes the text in private
 artifacts with hashes before calling a model. A failed read is recorded in
 `context_errors` and the request continues without a visible warning.
 
@@ -311,10 +327,16 @@ attachments total at most 15 MiB. The final note reports missing or excess image
 receive one Paseo `--image` per file. Guest input uses base64 image blocks.
 Check provider image support and local retention before enabling intake.
 
+The classifier, owner deep request and guest prompt include the event time
+with UTC offset, location (DM, group or topic) and asker role. Set `timezone`
+to an IANA name such as `Asia/Shanghai` if the host's local zone differs from
+the owner's. This setting changes model input and participates in the settings
+hash. Finish pending work before changing it.
+
 When DSH runs, it returns only `wa.inbound.v1` with exact `schema,decision,answer,confidence,reason`
 fields. Tool use, malformed JSON, nonfinite/low confidence or failure escalates.
 Questions about project state/files/execution always escalate conservatively.
-Only the owner sees the quick-answer note “未查询项目状态 · 未执行操作”.
+Quick answers to owner questions carry the note “未查询项目状态 · 未执行操作”.
 The listener records the decision before replying.
 A deep task follows the configured acknowledgement policy and sends at most one
 final reply to the original chat. Text acknowledgements and separate final replies use
@@ -344,8 +366,9 @@ sole writable result artifact `.wa-inbound-result.json` at the isolated Git root
 ```
 
 The artifact must be the agent's final action. It is opened O_NOFOLLOW, checked
-as a regular file <=64 KiB, parsed as strict JSON, and checked against exact key
-and random nonce with bounded plain text and `outbound_guard`. It alone never
+as a regular file up to 256 KiB and parsed as strict JSON. The listener checks
+the exact key and random nonce and runs `outbound_guard` on the full answer.
+Deep answers must contain 1 to 20,000 characters of nonblank plain text. The artifact alone never
 proves success: an initial `inspect` must be idle, `wait ID --timeout 1s --json`
 must report idle, and an independent fresh `inspect --json` must again report
 Status=idle and PendingPermissions=[]. Running snapshots return immediately so
@@ -415,19 +438,28 @@ permissions, final formatting, delegation or message delivery in your tenant.
 Quick and deep answers for the owner use the shared display-only card format.
 Each card has a blue “快速回答” / “深度分析” header, a small gray status note,
 a divider and the answer in `plain_text` (Markdown symbols are not interpreted).
-Before freezing, the card must pass the existing card validator and 16 KiB UTF-8
-file limit. For owner replies outside card mode, unsupported content (such as a bare HTTP URL) or JSON expansion above
-that limit falls back to complete text: `【快速回答/深度分析】`, the status on its
-own line if present, a blank line, then the answer. Nothing is truncated. A text
-payload that also exceeds the shared limit is rejected before freezing or send
-intent. Recovery never reselects the format of this fallback.
+The listener fits each owner or guest answer into 4,500 characters and a
+16 KiB UTF-8 card, leaving room for the header, mention and notes. When
+shortening an answer, it uses the last paragraph break that fits, then a
+line break if available, then a hard cut. The note adds “内容较长，已截断”.
+Owner DMs with `p2p_ack_policy=text` can fall back to a text reply when the
+card validator rejects content such as a bare HTTP URL. Recovery preserves
+the original format.
+
 Quick notes state that no project state was queried and no operation executed.
 Deep notes distinguish completed analysis from a result needing confirmation;
 isolated unapplied changes are explicitly labeled as not applied or merged.
 Guest answers always use cards. Guest and card-mode answers strip HTTP(S) schemes.
-Group replies neutralize mentions. Existing display-card size/content
-limits and readable-projection GET verification still apply; visual appearance
-is not independently verified by the offline tests.
+In groups and topics, each card starts with a mention of the person who
+asked, including the first progress card and any notices. The listener uses
+the sender's open ID from the event and escapes mentions in model output.
+It never mentions bots or adds mentions in DMs. Set `group_mention_back=false`
+to disable this. The first card freezes the choice for the event. GET
+verification checks that the mention key resolves to the expected open ID.
+Whether a PATCH notifies that person again remains unverified.
+
+Group failure messages direct the owner to local records. Agent and event
+IDs remain in the journal and in the owner's private diagnostics.
 
 Before final intent, the exact payload bytes/hash and `final_msg_type` are frozen
 in `final.json` (interactive) or `final.txt` (text). Recovery reads that original
@@ -455,28 +487,40 @@ send intent stores that same delivery context. Legacy frozen plans/intents witho
 delivery fields retain their original ordinary-send behavior. Completed/unknown
 old actions are not migrated or replayed.
 
-Trusted `inbound.group_ack_policy` accepts `thread` (default), `none`, `reaction` or `card`, affecting
-groups only. `none` omits the separate acknowledgement and records
-`ack_skipped.reason=trusted_group_ack_policy_none`; it creates neither ack intent
-nor a fabricated receipt. The final still quotes the original user message once.
-This avoids creating an ack topic that could force the final into that topic;
-an original message already in a topic remains subject to the service's placement
-rules. P2p acknowledgements are unchanged. A frozen ack intent or final delivery is
-never rewritten when this preference changes. It is excluded from the authority
-settings hash so old frozen plans remain recoverable; all other configuration
-identity/authority checks remain in force. An already recorded ack skip remains
-skipped rather than being recreated after a later preference change.
+Group mentions and owner DMs default to a quoted progress card. Choose
+`group_ack_policy=card` to keep a main-group exchange in the main group and
+a topic exchange in its topic. The legacy `thread` option opens a topic for
+a deep-task acknowledgement in the main group and can move the answer
+there too. Use `none` to omit the acknowledgement or `reaction` for an emoji.
+In every mode, the group answer is a card.
 
-With `card`, the quoted “正在思考” card starts with “处理中” or “排队中”.
-Each update shows elapsed time in seconds for the first minute and in minutes
-and seconds thereafter. The listener updates the card at most once per poll,
-every `thinking_tick_s` seconds (minimum 10) up to `thinking_max_ticks` times.
-Progress updates cap CLI calls at
-`thinking_tick_timeout_s` or the configured CLI timeout, whichever is shorter.
-The bot needs message update permission.
-If the initial POST is known never to have started, the listener tries a
-reaction. An unverified initial card or progress update stops further updates
-and leaves the answer as a separate quoted reply.
+With `p2p_ack_policy=card` (default), even a quick answer replaces the verified
+DM progress card. The same PATCH fallback and unknown-outcome rules apply.
+Set `p2p_ack_policy=text` for a separate text acknowledgement on deep tasks
+and a separate final reply. The listener freezes the acknowledgement mode
+per event and preserves existing intents and skips.
+
+The progress card starts with “正在思考” and a “处理中” or “排队中” note.
+Updates show elapsed time. Once steps are available the title changes to
+“正在处理”. Up to four groups of steps appear, with repeated steps combined
+(for example, “查看文件 ×2”) and an ellipsis on the current one.
+The listener reads up to 1 MiB of guest stream output per update. For an
+owner's running deep task, it reads the last 40 tool log lines with
+`paseo logs ID --filter tools --tail 40`. Only fixed labels appear on the
+card. The progress record stores categories, counts and a stream offset,
+without tool inputs or partial answers. A failed log read keeps the last
+steps and does not count toward the task's query failure limit.
+
+The listener updates at most once per poll. The first `thinking_max_ticks`
+updates (40 by default) use `thinking_tick_s` (15 seconds). Further updates
+use `thinking_slow_tick_s` (60 seconds). Both intervals have a 10-second
+minimum. After `thinking_total_ticks` regular updates (160), one last frame
+shows “正在处理 · 已超过 N 分钟”. The bot needs message update permission.
+Progress PATCH calls use the shorter of `thinking_tick_timeout_s` and the
+configured CLI timeout. If the initial group POST is known never to have
+started, the listener tries a reaction. An unverified initial card or
+progress update stops further updates and leaves the answer as a separate
+quoted reply.
 
 With `group_final_delivery` set to `patch` (the default), the answer replaces
 the verified progress card in place using `messages.update_card`. This
@@ -489,13 +533,13 @@ pre-send state with no acknowledgement or pending request. An uncertain final
 PATCH leaves `final_unknown` and never triggers a replacement POST or PATCH.
 
 Set `group_final_delivery` to `new_message` to send a new quoted reply.
-**Replies never mention anyone. A bot subscribed only to mentions will
-not receive them.** After verifying the reply, the listener changes the
+The reply mentions only human askers. Bots subscribed only to mentions will
+miss it. After verifying the reply, the listener changes the
 progress card to “已回复”. If delivery is uncertain, it tries once to mark
 the card “结果待确认”. Neither update can resend the answer.
 
 The event freezes its delivery choice. The listener reads `guest_card_note`
-when it builds the final card. Delivery preferences, tick settings and
+when it builds the final card. Delivery and mention preferences, tick settings and
 `guest_card_note` are excluded from the authority hash. Other guest settings,
 rate limits and image settings affect that hash. Finish pending work before
 changing them.
@@ -507,7 +551,6 @@ answers and escalations; it sends no separate text/topic ack. The durable stream
 reader still only journals events: reaction work runs in the foreground processing
 loop before routing, so network calls do not block the event-reader thread. This is
 receipt acknowledgement, not a claim that investigation or execution is complete.
-Private-chat text acknowledgements retain their previous behavior.
 
 The independent intent uses exactly `inbound:KEY:ack-reaction`, pinning source,
 chat, emoji, bot identity and app. The shared [reaction CLI](messages.md#bot-reaction-acknowledgements)

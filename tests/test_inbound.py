@@ -82,6 +82,8 @@ class InboundTests(unittest.TestCase):
         self.conf['publisher'].update(transport='lark_cli',expected_app_id='cli_fixture',cli_argv=['synthetic-lark'],cli_config_dir=str(self.root/'private'))
         self.conf['inbound']={'enabled':True,'expected_app_id':'cli_fixture','owner_open_id':'ou_owner','test_chat_id':'oc_fixture',
             'project_id':self.project['id'],'gpt_provider':'codex/synthetic','worktree_root':str(self.root/'isolated')}
+        # Retain coverage for the opt-in legacy acknowledgement paths.
+        self.conf['inbound'].update(p2p_ack_policy='text',group_ack_policy='thread')
         self.ds=DS();self.paseo=FakePaseo();self.worktrees=FakeWorktrees();self.replies=[]
         self.reply_status='completed'
         def sender(request,chat,path):
@@ -110,7 +112,7 @@ class InboundTests(unittest.TestCase):
         cases=[{'sender_id':'ou_other'},{'sender_type':'bot'},{'sender_type':'app'}, {'sender_id':'ou_bot'},
             {'chat_type':'group','chat_id':'oc_other','mentions':[{'id':'ou_bot'}]},
             {'chat_type':'group','mentions':[]},{'chat_type':'group','mentions':[{'id':'ou_fake','name':'Work Assistant'}]},
-            {'message_type':'file'},{'create_time':'1'}, {'create_time':str(round((time.time()+600)*1000))},
+            {'message_type':'file','sender_id':'ou_other'},{'create_time':'1'}, {'create_time':str(round((time.time()+600)*1000))},
             {'type':'other.event'},{'chat_type':'unknown'}]
         for n,changes in enumerate(cases):
             r=self.accept(message_id='om_filter_'+str(n),content='private_unrelated_text',**changes)
@@ -527,28 +529,19 @@ class InboundTests(unittest.TestCase):
         self.assertEqual(done['data']['final_intent']['msg_type'],'text')
         self.assertEqual((directory/'final.txt').read_bytes(),raw);self.assertFalse((directory/'final.json').exists())
 
-    def test_json_byte_limit_falls_back_before_freeze_without_truncating_answer(self):
-        # Valid plain text fits 16 KiB, while JSON escaping pushes the otherwise
-        # supported (<5000 character) card body above the shared file limit.
-        answer='😀'*3500+'\\'*1200
-        self.assertLess(len(answer),5000);self.assertGreater(len(dumps({'answer':answer}).encode()),16*1024)
-        record=self.accept();status='需要进一步确认 · 未应用改动'
-        done=self.engine.final(record,answer,'needs_user',title='深度分析',note=status)
-        expected='【深度分析】\n'+status+'\n\n'+answer
-        self.assertLess(len(expected.encode()),16*1024)
-        self.assertEqual(done['data']['status'],'needs_user');self.assertEqual(done['data']['final_msg_type'],'text')
-        self.assertEqual(self.replies[0][2],expected)
-        directory=self.store.root/'inbound'/record['id']
-        self.assertEqual((directory/'final.txt').read_bytes(),expected.encode());self.assertFalse((directory/'final.json').exists())
-
-    def test_invalid_oversize_final_is_rejected_before_artifact_or_final_plan(self):
-        record=self.accept()
-        with self.assertRaises(ProtocolError):
-            self.engine.final(record,'😀'*5000,title='快速回答',note='未查询项目状态 · 未执行操作')
-        data=self.store.get(record['id'])['data'];directory=self.store.root/'inbound'/record['id']
-        self.assertNotIn('final_msg_type',data);self.assertNotIn('final_intent',data)
-        self.assertFalse((directory/'final.txt').exists());self.assertFalse((directory/'final.json').exists())
-        self.assertEqual(self.replies,[])
+    def test_json_byte_limit_cuts_before_freeze_and_marks_answer(self):
+        for i,answer in enumerate(('😀'*3500+'\\'*1200,'😀'*5000)):
+            record=self.accept(message_id=json.loads(event())['message_id']+str(i))
+            done=self.engine.final(record,answer,'needs_user',title='深度分析',note='需要进一步确认')
+            self.assertEqual(done['data']['status'],'needs_user')
+            self.assertEqual(done['data']['final_msg_type'],'interactive')
+            raw=self.replies[-1][2]
+            self.assertLessEqual(len(raw.encode()),16*1024)
+            shown=json.loads(raw)['elements'][-1]['text']['content']
+            self.assertTrue(answer.startswith(shown))
+            self.assertLess(len(shown),len(answer))
+            self.assertIn('内容较长，已截断',raw)
+            self.assertEqual((self.store.root/'inbound'/record['id']/'final.json').read_bytes(),raw.encode())
 
     def test_shared_card_send_unknown_restart_preserves_payload_and_never_posts_again(self):
         transport=FakeReplyHTTP(self.store,'om_synthetic');transport.send_error=messages.AmbiguousError('synthetic lost acknowledgement')

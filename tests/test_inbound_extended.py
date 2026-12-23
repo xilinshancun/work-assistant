@@ -93,7 +93,8 @@ class InboundExtended(unittest.TestCase):
         self.assertTrue(r['data']['event']['image_hint'])
         self.assertIsNone(self.accept(message_id='om_bad', reply_to='../../a'))
         self.assertEqual(self.accept(message_id='om_i', content='', message_type='image')['data']['status'], 'received')
-        self.assertEqual(self.accept(message_id='om_e', content='')['data']['status'], 'ignored')
+        self.assertEqual(self.accept(content='', message_id=json.loads(base.event())['message_id']+'empty',
+                                     create_time=str(int(time.time()*1000)-1000))['data']['status'], 'notice_pending')
 
     def test_journal_limits_and_human_reset(self):
         self.options.update(bot_max_per_window=1, bot_max_consecutive=2, bot_idle_reset_s=1200, guest_max_per_hour=1, group_scope='all')
@@ -241,7 +242,7 @@ class InboundExtended(unittest.TestCase):
         r = self.new_engine().advance(self.due(r))
         self.assertEqual(r['data']['progress_seq'], 1)
         self.assertNotEqual(self.replies[0][2], self.replies[1][2])
-        r = self.new_engine().advance(self.due(r))
+        r = self.new_engine().advance(r)  # Slow tick is not due yet.
         self.assertEqual(len(self.replies), 2)
         with patch.object(engine, 'reply', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             engine.final(r, 'https://example.invalid/abc')
@@ -511,9 +512,10 @@ class InboundExtended(unittest.TestCase):
                 self.assertEqual(done['data']['final_text_hash'], digest(raw))
                 self.assertEqual(self.replies[-1][2], raw.decode())
                 elements = json.loads(raw)['elements']
-                self.assertEqual([e['tag'] for e in elements], ['note', 'hr', 'div'] if expected else ['div'])
+                self.assertEqual(elements[0]['text']['content'], '<at id=ou_other></at>')
+                self.assertEqual([e['tag'] for e in elements[1:]], ['note', 'hr', 'div'] if expected else ['div'])
                 if expected:
-                    self.assertEqual(elements[0]['elements'][0]['content'], expected)
+                    self.assertEqual(elements[1]['elements'][0]['content'], expected)
                 self.assertEqual(elements[-1]['text']['content'], '回答。')
                 self.assertNotIn('示例项目', raw.decode())
 
@@ -652,7 +654,7 @@ class InboundExtended(unittest.TestCase):
         self.assertEqual(done['data']['status'], 'completed')
         self.assertFalse(run.exists())
         final = self.replies[-1][2]
-        self.assertEqual([e['tag'] for e in json.loads(final)['elements']], ['div'])
+        self.assertEqual([e['tag'] for e in json.loads(final)['elements']], ['div', 'div'])
         self.assertNotIn('示例项目', final)
         for part in ('＠_user', '＜at', 'example.invalid', '[REDACTED]'):
             self.assertIn(part, final)
