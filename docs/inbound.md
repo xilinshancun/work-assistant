@@ -458,6 +458,9 @@ the older listener reports an error for it on every loop. To check:
    between. If `in_flight` is not 0, start the listener and return to step 2.
    Otherwise switch versions.
 
+An `in_flight` of 0 does not cover a task that starts after its slot was released
+because the launch was never found. Check the day's workspace in Paseo for one.
+
 The version with daily records refuses to start when the history directory is
 `guest_read_root` or lies inside it, because guests could then read private
 conversations. The command prints `"error_type":"ValueError"` without a reason.
@@ -489,8 +492,11 @@ removed. The listener then uses the sole remaining workspace for that folder,
 or creates one. A failed listing never counts as absence. After an ambiguous
 or interrupted creation, the listener waits 120 seconds and lists again before
 it may create a workspace. The background thread and deep tasks share this record
-and a lock, so they never create two at once. If several workspaces share the day folder and none
-is the recorded one, archive all but one and ask again.
+and a lock, so they never create two at once. If Paseo completes the first
+request more than 120 seconds late, the day can end up with an extra workspace.
+The listener keeps using the recorded one, and you can archive the other. If
+several workspaces share the day folder and none is the recorded one, archive
+all but one and ask again.
 
 Handling guest messages, quick answers and notices never calls Paseo. Both queries
 before a launch, the workspace listing and the label lookup, time out after
@@ -501,9 +507,17 @@ other messages continue. The listener retries after 2, 10, 30 and 120 seconds.
 Nothing has been launched at this point. It then replies “暂时连不上 Paseo”.
 Start Paseo and ask again.
 
+The launch command itself may take up to 30 seconds. Other receipts and answers
+wait during that time. A launch that times out or is killed has an unknown
+outcome, because Paseo may still start the task.
+
 If a launch has an unknown outcome, the listener only looks up its label.
+It never launches the task again.
 When a successful lookup still finds nothing ten minutes after the launch, the
-task slot is released. The asker gets “没有查到这次深度任务” and can ask again.
+task slot is released and the asker gets “没有查到这次深度任务”. The original task
+can still start after that, and its answer will not be delivered. Before asking
+again, check the day's workspace in Paseo. Otherwise two tasks may run at once.
+
 Archiving the workspace while a task runs also releases the slot.
 Three cases still hold the slot until a person acts. Stop the listener before
 running `inspect` or `resolve`, because all three use the same lock. Start it

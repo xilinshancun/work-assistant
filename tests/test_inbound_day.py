@@ -30,9 +30,12 @@ with open(home/'calls', 'a') as out:
 rows = home/'rows.json'
 found = json.loads(rows.read_text()) if rows.exists() else []
 hang = home/'hang'
-if hang.exists() and hang.read_text() == args[1]:
+if hang.exists() and hang.read_text() in args[:2]:
     time.sleep(60)
-if args[1] == 'create':
+if args[0] == 'ls':
+    agents = home/'agents.json'
+    print(agents.read_text() if agents.exists() else '[]')
+elif args[1] == 'create':
     row = dict(cwd=args[args.index('--path')+1], name=args[args.index('--title')+1], workspaceId='wks_script')
     rows.write_text(json.dumps(found + [row]))
     print(json.dumps(row))
@@ -355,6 +358,27 @@ class ScriptTests(DayCase):
                 self.assertEqual(self.rows()[0]['status'], 'unknown')
                 self.check_settle(folder)
 
+    def test_hung_launch_returns_soon_and_is_only_reconciled_by_label(self):
+        self.paseo = self.real()
+        self.engine = self.new_engine()
+        (self.root/'hang').write_text('run')
+        before = time.monotonic()
+        with patch.object(host_module, 'LAUNCH_TIMEOUT_S', 1, create=True):
+            r = self.engine.advance(self.accept(**ext.GROUP))
+        self.assertLess(time.monotonic()-before, 15)
+        def runs():
+            return [c for c in self.calls() if c[1][0] == 'run']
+        self.assert_gone(runs()[0][0])
+        self.assertEqual((r['data']['status'], r['data']['gpt_unresolved']), ('outcome_unknown', True))
+        r = self.engine.advance(r)
+        self.assertEqual(r['data']['status'], 'outcome_unknown')
+        # The daemon finishes the killed request later.
+        (self.root/'agents.json').write_text(dumps([dict(id='agent_late', cwd=r['data']['cwd'])]))
+        r = self.engine.advance(r)
+        self.assertEqual((r['data']['status'], r['data']['agent_id']), ('gpt_running', 'agent_late'))
+        self.assertEqual(len(runs()), 1)
+        self.assertNotIn('final_intent', r['data'])
+
     def test_sigkill_during_background_creation(self):
         folder = self.folder()
         (self.root/'hang').write_text('create')
@@ -555,6 +579,14 @@ class StatusTests(DayCase):
 
 
 class BoundTests(DayCase):
+    def test_launch_timeout_is_thirty_seconds_or_a_shorter_cli_timeout(self):
+        for configured, expected in ((75,30), (12,12)):
+            call = Mock(return_value=ProcessResult(timed_out=True))
+            cli = Paseo(dict(self.engine.settings, cli_timeout=configured), process=call)
+            with self.assertRaises(ValueError):
+                cli.launch('key', self.root, self.root/'request.json', self.root/inbound.RESULT)
+            self.assertEqual(call.call_args.kwargs['timeout'], expected)
+
     def test_creation_timeout_is_short_and_inside_the_settle_time(self):
         call = Mock(return_value=ProcessResult(timed_out=True))
         with self.assertRaises(ValueError):

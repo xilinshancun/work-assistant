@@ -15,6 +15,8 @@ CREATE_SETTLE_S = 120
 CREATE_TIMEOUT_S = 20
 # Queries run in the message loop, so a stuck daemon must fail fast.
 QUERY_TIMEOUT_S = 10
+# A launch also blocks the message loop. After a timeout only its label is looked up.
+LAUNCH_TIMEOUT_S = 30
 
 
 def prepare_paseo(value, base):
@@ -133,7 +135,7 @@ class Paseo:
             prompt+=' Work only in '+str(result_path.parent)+'. Only if separately authorized to change code, create a git worktree under that folder first. This request is read-only.'
         for image in images:
             args+=['--image',str(Path(image).resolve())]
-        value=self.call(args+[prompt],cwd,mutating=True)
+        value=self.call(args+[prompt],cwd,mutating=True,timeout=min(LAUNCH_TIMEOUT_S,self.settings['cli_timeout']))
         if (type(value) is not dict or value.get('status') not in {'created','running'} or
                 type(value.get('cwd')) is not str or Path(value['cwd']).expanduser().resolve()!=Path(cwd).expanduser().resolve()):
             raise ProtocolError('Paseo run acknowledgement does not match workspace')

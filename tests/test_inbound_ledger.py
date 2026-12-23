@@ -299,7 +299,9 @@ class LedgerTests(unittest.TestCase):
         with patch.object(inbound.time, 'time', return_value=started+inbound.LAUNCH_SETTLE_S+1):
             done = self.engine.advance(self.store.get(r['id']))
         self.assertEqual((done['data']['status'],done['data']['gpt_unresolved']), ('needs_user',False))
-        self.assertIn('请重新提问', self.replies[-1][2])
+        for text in ('原任务仍可能稍后启动', '重新提问前，请先在 Paseo 当天的工作区查看', '同时跑两个'):
+            self.assertIn(text, self.replies[-1][2])
+        self.assertTrue(inbound_ledger.FAILURE_NOTICE.fullmatch(inbound_ledger.LAUNCH_UNCONFIRMED))
         self.assertEqual(sum(c[0] == 'run' for c in self.paseo.calls), 1)
         self.assertEqual(self.row(done)[0]['status'], '未答出')
         self.assertEqual(self.deep(message_id='om_after', **ext.GROUP)['data']['status'], 'gpt_running')
