@@ -123,7 +123,7 @@ wa example --output practice-project
 | 私聊、群内 @、图片提问、进度卡片与访客只读查询 | [可选入站](docs/inbound.md)（默认关闭，需额外依赖与租户验收） |
 | 出错或结果不明 | [排障](docs/troubleshooting.md)、[安全模型](SECURITY.md) |
 
-入站监听把群聊和本人私聊按消息日期保存到 `group_history_dir`。在 Paseo 每天的「群聊记录」工作区里，从 Files 打开每次问答的 Markdown 文件。设 `inbound.host=none` 可只保留本地记录和无需深度任务的答复。
+入站监听把群聊和本人私聊按消息日期保存到 `group_history_dir`。在 Paseo 每天的「群聊记录」工作区里，从 Files 打开每次问答的 Markdown 文件。也可以安装[群聊记录插件](integrations/paseo-plugin/wa-conversations/README.md)，按话题浏览当天的问答。设 `inbound.host=none` 可只保留本地记录和无需深度任务的答复。
 
 从当前源码安装 Work Assistant 后，将完整的 `skills/work-assistant-feishu/` 目录复制或链接到你的 Agent 技能目录，例如 `~/.agents/skills/work-assistant-feishu`。如果已有同名定制版，先比对本地绑定和操作要求。重新打开会话后，告诉 Agent 使用哪份私有 Work Assistant 配置。飞书身份、收件人和监听范围由该配置决定。
 

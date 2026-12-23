@@ -1,0 +1,6 @@
+{
+  "id": "wa-conversations",
+  "name": "群聊记录",
+  "description": "在每日工作区按话题浏览群聊和本人私聊。",
+  "requirements": { "paseo": ">=0.15.1" }
+}

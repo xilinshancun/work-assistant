@@ -1,0 +1,21 @@
+{
+  "name": "wa-conversations",
+  "private": true,
+  "version": "0.1.0",
+  "files": ["paseo-plugin.json", "index.client.tsx", "index.server.ts", "shared/", "client/", "server/"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild index.client.tsx index.server.ts client/topics.ts --bundle --outdir=dist --packages=external --platform=node --format=cjs --jsx=automatic",
+    "test": "npm run build && node --test tests/*.test.cjs"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.15.1",
+    "@types/node": "^22.20.5",
+    "@types/react": "~19.2.0",
+    "esbuild": "^0.28.2",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

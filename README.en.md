@@ -123,7 +123,7 @@ See [capabilities](docs/capabilities.md), the [security model](SECURITY.md), and
 | Owner DMs, group mentions, images, progress cards and guest access | [Optional inbound](docs/inbound.md) (disabled by default; additional dependencies and tenant checks) |
 | Troubleshoot | [Troubleshooting](docs/troubleshooting.md), [security model](SECURITY.md) |
 
-Inbound saves group exchanges and owner DMs by message date under `group_history_dir`. Open each Markdown conversation in Files in the daily Paseo workspace. Use `inbound.host=none` to keep the local ledger without deep tasks.
+Inbound saves group exchanges and owner DMs by message date under `group_history_dir`. Open each Markdown conversation in Files in the daily Paseo workspace or browse by topic with the [conversation panel](integrations/paseo-plugin/wa-conversations/README.md). Use `inbound.host=none` to keep the local ledger without deep tasks.
 
 After installing Work Assistant from this checkout, copy or link the entire `skills/work-assistant-feishu/` directory into your agent's skills directory, such as `~/.agents/skills/work-assistant-feishu`. Compare any existing customized copy before replacing it. Start a new session and point the agent to your private Work Assistant configuration.
 
