@@ -1,9 +1,12 @@
 # Opt-in Feishu intake
 
-This separate foreground command handles an explicitly enabled owner's direct
-messages and group mentions. Guest access in approved groups requires a separate opt-in. It does
-not alter daily schedules, report rendering, publishing or outgoing-message
-authorization. It is disabled when `inbound` is absent or `enabled` is false.
+This foreground command handles the owner's direct messages and group mentions.
+It is disabled when `inbound` is absent or `enabled` is false. Guest access in
+approved groups requires a separate opt-in and works only on macOS with
+`/usr/bin/sandbox-exec`. Install Claude Code and sign in before enabling guests.
+
+Intake does not alter daily schedules, report rendering, publishing or
+outgoing-message authorization.
 Incoming text, posts and images cannot authorize edits, publishing, credential reads,
 access to other chats or retries of uncertain actions.
 
@@ -49,10 +52,14 @@ Both scopes require a bot mention by ID. By default only the owner can ask.
 Changing the scope does not replay ignored messages.
 
 To allow guest questions, merge the following synthetic example into `inbound`.
-Replace all three absolute paths and the model before enabling it. This grants
-users and bots in allowed groups access to answers drawn from the specified
-project. Check that the entire audience may see those answers. Keep the CLI
-config, journal, private history and run directories outside the read root.
+Replace all three absolute paths and the model before enabling it. Users and
+bots in allowed groups can get answers drawn from the directory set in
+`guest_read_root`. The grants for `project_id` do not cover this directory.
+Check that the entire audience may see those answers.
+
+Keep the CLI config, journal and private history outside the read root.
+Each guest run uses `~/.local/share/work-assistant/guest-runs/<key>`.
+The read root cannot equal, contain or sit inside the `guest-runs` directory.
 
 ```json
 {
@@ -103,28 +110,39 @@ human message or an idle gap longer than `bot_idle_reset_s` to reset the sequenc
 this interval follows `bot_window_s`. The per-sender limit still applies.
 
 Guests use a separate FIFO queue and never occupy the owner's Paseo slot.
-Each run needs macOS `sandbox-exec`, authenticated Claude Code, Git and
-`/usr/bin/python3`. Check both layers of protection before rollout.
+Each run also needs Git and `/usr/bin/python3`. Set `guest_claude_argv` to
+a list containing one absolute path. Use the native installer binary
+(`~/.local/bin/claude`, with `~` expanded) or a self-contained binary outside
+HOME. The guest has a fixed `PATH` of `/usr/bin:/bin:/usr/sbin:/sbin`.
+The sandbox does not support npm or nvm installations under HOME.
+
+Check both layers of protection before rollout.
 
 1. Claude receives no built-in tools. Its only tools come from a read-only
    MCP server that lists, reads and searches files and reads recent commits.
    The listener disables slash commands and replaces ASCII `@` with `＠` in
    untrusted input to prevent automatic file expansion.
 2. The macOS sandbox denies reads under HOME except the directory itself,
-   the configured project, the current run, Claude's executable and installation
-   directories, the configured CA file and the Claude configuration directory.
+   `guest_read_root`, the current run, the configured CA file and the Claude
+   configuration directory. It also allows reads of the resolved Claude
+   executable. It grants read access to `~/.local/bin` or `~/.local/share/claude`
+   only if that directory contains the configured or resolved executable.
    The profile lets the guest read metadata of the folders above the read
    root, but not list them, because git needs to resolve the full path.
    Claude can read and write its configuration directory for authentication.
    Read exceptions there deny access to `CLAUDE.md`, `projects`, `sessions`,
    `file-history`, `skills`, `commands`, `plugins`, `shell-snapshots`, `session-env`,
    `backups` and `todos`. Use a dedicated guest config directory if possible.
-   The run directory is writable. Writes to the project are denied. Paths
-   outside HOME remain readable except `guest_deny_paths`, which defaults to
-   `/private/tmp` and `/Volumes`. **Network access remains open.**
+   The guest has no write tools. Under HOME, the profile allows writes only
+   to the Claude configuration directory and the current run directory.
+   It always denies writes to `guest_read_root` but otherwise does not restrict
+   writes outside HOME. Paths outside HOME remain readable except
+   `guest_deny_paths`, which defaults to `/private/tmp` and `/Volumes`.
+   **Network access remains open.**
 
-The listener loads string entries from the trusted `settings.json` environment.
-Both `TMPDIR` and `CLAUDE_CODE_TMPDIR` point into the private run directory.
+The file `settings.json` in `guest_claude_config_dir` is optional. If present,
+it must be a valid JSON object. The listener loads only string values
+from its `env` object. Both `TMPDIR` and `CLAUDE_CODE_TMPDIR` point into the private run directory.
 On restart the listener checks the group leader and run path before adopting
 or stopping a process. It never relaunches the guest. If identity checks fail,
 the listener records the first failure time and keeps the slot. If identity
@@ -450,9 +468,10 @@ identity/authority checks remain in force. An already recorded ack skip remains
 skipped rather than being recreated after a later preference change.
 
 With `card`, the quoted “正在思考” card starts with “处理中” or “排队中”.
-After a minute, elapsed time appears in minutes and seconds. The listener updates
-elapsed time at most once per poll, every `thinking_tick_s` seconds (minimum
-10) up to `thinking_max_ticks` times. Progress updates cap CLI calls at
+Each update shows elapsed time in seconds for the first minute and in minutes
+and seconds thereafter. The listener updates the card at most once per poll,
+every `thinking_tick_s` seconds (minimum 10) up to `thinking_max_ticks` times.
+Progress updates cap CLI calls at
 `thinking_tick_timeout_s` or the configured CLI timeout, whichever is shorter.
 The bot needs message update permission.
 If the initial POST is known never to have started, the listener tries a

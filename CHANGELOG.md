@@ -19,6 +19,20 @@ workflow can publish; normal test CI never uploads to a registry.
   guest access is enabled. The owner keeps quick answers and Paseo deep analysis.
   Claude Code answers guests using read-only access to one project under macOS
   `sandbox-exec`. Only the owner can ask by direct message.
+- Set `group_scope=all` to answer mentions in every group the bot joins.
+  If guests are enabled, members and bots in all those groups can ask.
+- Set `group_history_dir` to save each verified group reply and its question
+  in a private file, including guest exchanges.
+- Route the owner's group mentions straight to Paseo with `group_routing=direct`.
+- Collect the owner's group tasks in one Paseo project with `paseo_project_id`
+  and label the workspaces with `group_names`.
+- Allow additional trusted Paseo provider aliases with `gpt_provider_aliases`.
+- Stop and clean up an identified guest run with `inbound resolve --guest`
+  without sending another reply.
+- Accept the selected child message or the topic root as the `parent_id`
+  when verifying `messages send --reply-to` in an existing topic.
+- Raise the event line limit from 64 KiB to 1 MiB. Skip oversized lines
+  and keep listening.
 - Accept image messages and images in posts. Flag unreadable images in replies.
 - Show a thinking card immediately with `group_ack_policy=card`. The answer
   replaces the verified card by default (`group_final_delivery=patch`). Choose

@@ -94,7 +94,7 @@ class Units(unittest.TestCase):
                   'terraform.tfstate','ssh_host_ed25519_key','api_key.sh','private_key/file.ini','password.cfg',
                   'KEY.PPK','serviceaccount.json','wandb/log.py','.hidden/file.md','custom.py']
         allowed = ['tokenizer/bench_tokenizer.py','auth/ExamplePasswordForm.jsx','token_group.cuh',
-                   'example_credential_refresh.go','secret/example.md']
+                   'example_credential_rotation.go','secret/example.md']
         for name in denied + allowed:
             path = self.repo / name
             path.parent.mkdir(exist_ok=True)
@@ -402,7 +402,7 @@ class Units(unittest.TestCase):
         self.assertTrue(response['isError'])
 
     def test_owner_patterns_and_name_exemptions(self):
-        allowed = ['example-service/infra/k8s/tokenizers/catalog.json','ui/tokens/colors.css',
+        allowed = ['example-service/config/tokenizers/catalog.json','ui/tokens/colors.css',
                    'example.env','foo.env.example','foo.env.sample','tokenizer/config.yaml']
         allowed += ['tokens/x.'+ext for ext in 'scss less sql proto graphql html htm ipynb'.split()]
         denied = ['secrets/prod.yaml','tokens/gh.txt','netrc','_netrc','pgpass','npmrc','pypirc',

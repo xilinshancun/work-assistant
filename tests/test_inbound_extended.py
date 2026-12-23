@@ -52,6 +52,11 @@ class InboundExtended(unittest.TestCase):
     def setUp(self):
         self.setUpBase()
         self.root = self.root.resolve()
+        # Guest processes are mocked. Keep these fixtures usable on Linux.
+        if not guest.SANDBOX_EXEC.is_file():
+            sandbox = patch.object(guest, 'SANDBOX_EXEC', self.root / 'sandbox-exec')
+            sandbox.start().touch()
+            self.addCleanup(sandbox.stop)
         self.cfg = self.root / 'cfg'
         self.cfg.mkdir()
         (self.cfg / 'settings.json').write_text(dumps({'env': {'PROXY': 'fixture', 'BAD': 5,
@@ -122,6 +127,48 @@ class InboundExtended(unittest.TestCase):
         del self.options['guest_model']
         with self.assertRaises(ValueError):
             self.new_engine()
+
+    def test_guest_requires_sandbox_exec_only_when_enabled(self):
+        with patch.object(guest, 'SANDBOX_EXEC', self.root / 'missing-sandbox-exec'):
+            with self.assertRaisesRegex(ValueError, 'macOS.*sandbox-exec'):
+                self.new_engine()
+            guest.validate(dict(self.options, guest_enabled=False))
+
+    def test_guest_settings_file_optional_but_malformed_fails(self):
+        settings = self.cfg / 'settings.json'
+        settings.unlink()
+        run = self.root / 'no-settings'
+        run.mkdir()
+        _, env = guest.prepare(self.engine.settings, run, 'question', [])
+        self.assertEqual(env['CLAUDE_CONFIG_DIR'], str(self.cfg))
+        self.assertNotIn('PROXY', env)
+        settings.write_text('{')
+        invalid_run = self.root / 'invalid-settings'
+        invalid_run.mkdir()
+        with self.assertRaises(json.JSONDecodeError):
+            guest.prepare(self.engine.settings, invalid_run, 'question', [])
+
+    def test_guest_read_root_must_be_disjoint_from_runs(self):
+        with patch.object(Path, 'home', return_value=self.root):
+            runs = guest.run_path('inbound_' + 'a' * 32).parent
+            runs.parent.mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, 'guest_read_root.*guest-runs'):
+                guest.validate(dict(self.options, guest_read_root=str(runs.parent)))
+            child = runs / 'nested'
+            child.mkdir(parents=True)
+            alias = self.root / 'alias'
+            alias.symlink_to(child)
+            roots = [runs, child, alias]
+            # On a case-insensitive filesystem resolve() can preserve a different spelling.
+            alternate = runs.with_name('GUEST-RUNS')
+            if alternate.is_dir():
+                roots.extend([alternate, alternate / 'nested'])
+            for root in roots:
+                with self.subTest(root=root), self.assertRaisesRegex(ValueError, 'guest_read_root.*guest-runs'):
+                    guest.validate(dict(self.options, guest_read_root=str(root)))
+            sibling = runs.with_name('guest-runs-archive')
+            sibling.mkdir()
+            guest.validate(dict(self.options, guest_read_root=str(sibling)))
 
     def test_images_count_retries_private_files_paseo_and_restart(self):
         tags = [dict(tag='img', image_key=k) for k in ('one', 'bad', 'large', 'two', 'skip')]
@@ -551,7 +598,7 @@ class InboundExtended(unittest.TestCase):
         run = Path(d['guest_run_dir'])
         argv = self.popen.call_args.args[0]
         kw = self.popen.call_args.kwargs
-        self.assertEqual(argv[:3], ['/usr/bin/sandbox-exec', '-f', str(run / 'profile.sb')])
+        self.assertEqual(argv[:3], [str(guest.SANDBOX_EXEC), '-f', str(run / 'profile.sb')])
         self.assertEqual(argv[4:], ['-p', '--setting-sources', '', '--tools', '', '--strict-mcp-config',
                          '--mcp-config', str(run / 'mcp.json'), '--allowedTools', guest.TOOLS, '--permission-mode',
                          'dontAsk', '--disable-slash-commands', '--no-session-persistence', '--model', 'fixture',

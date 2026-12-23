@@ -16,6 +16,7 @@ from .util import dumps, strict_json, redact
 
 TOOLS = ','.join('mcp__project__' + name for name in ('list_files', 'read_file', 'search', 'recent_commits'))
 DENY = ['/private/tmp', '/Volumes']
+SANDBOX_EXEC = Path('/usr/bin/sandbox-exec')
 
 
 def join_label(*parts):
@@ -56,10 +57,24 @@ def safe_path(value):
     return path
 
 
+def _runs_dir():
+    return Path.home().resolve() / '.local/share/work-assistant/guest-runs'
+
+
+def _contains(directory, path):
+    # Compare directory identities even when macOS preserves a different case.
+    # The guest-runs directory need not exist yet.
+    return directory.is_dir() and any(
+        directory.samefile(p) for p in (path, *path.parents) if p.is_dir()
+    )
+
+
 def validate(settings):
     required = ('guest_read_root', 'guest_claude_argv', 'guest_claude_config_dir', 'guest_model')
     if type(settings.get('guest_enabled', False)) is not bool:
         raise ValueError('invalid guest_enabled')
+    if settings.get('guest_enabled') and not SANDBOX_EXEC.is_file():
+        raise ValueError('guest_enabled requires macOS with /usr/bin/sandbox-exec')
     if settings.get('guest_enabled') and not all(k in settings for k in required):
         raise ValueError('missing required guest settings')
     for key in ('guest_owner_label', 'guest_project_label', 'guest_card_note'):
@@ -76,6 +91,11 @@ def validate(settings):
             path = safe_path(settings[key])
             if path in ('/', str(Path.home().resolve())) or (key == 'guest_read_root' and not Path(path).is_dir()):
                 raise ValueError('invalid ' + key)
+            if key == 'guest_read_root':
+                root = Path(path)
+                runs = _runs_dir().resolve()
+                if _contains(root, runs) or _contains(runs, root):
+                    raise ValueError('guest_read_root must not overlap the guest-runs directory')
             settings[key] = path
     if 'guest_claude_argv' in settings:
         argv = settings['guest_claude_argv']
@@ -155,14 +175,18 @@ def answer_text(text):
 def run_path(key):
     if not re.fullmatch('inbound_[a-f0-9]{32}', key):
         raise ValueError('invalid run key')
-    return Path.home().resolve() / '.local/share/work-assistant/guest-runs' / key
+    return _runs_dir() / key
 
 
 def prepare(settings, run, text, images, context=""):
     tmp = run / 'tmp'
     tmp.mkdir(mode=0o700)
     cfg = Path(settings['guest_claude_config_dir'])
-    overlay = strict_json((cfg / 'settings.json').read_text(encoding='utf-8')).get('env', {})
+    try:
+        config = (cfg / 'settings.json').read_text(encoding='utf-8')
+    except FileNotFoundError:
+        config = '{}'
+    overlay = strict_json(config).get('env', {})
     env = {k: v for k, v in overlay.items() if type(v) is str}
     env.update(HOME=str(Path.home().resolve()), USER=pwd.getpwuid(os.getuid()).pw_name,
                PATH='/usr/bin:/bin:/usr/sbin:/sbin', CLAUDE_CONFIG_DIR=str(cfg),
@@ -195,7 +219,7 @@ def prepare(settings, run, text, images, context=""):
     private_write(run / 'input.jsonl', (dumps(message) + '\n').encode())
     for name in ('stdout', 'stderr'):
         private_write(run / name, b'')
-    argv = ['/usr/bin/sandbox-exec', '-f', str(run / 'profile.sb'), *settings['guest_claude_argv'],
+    argv = [str(SANDBOX_EXEC), '-f', str(run / 'profile.sb'), *settings['guest_claude_argv'],
             '-p', '--setting-sources', '', '--tools', '', '--strict-mcp-config', '--mcp-config',
             str(run / 'mcp.json'), '--allowedTools', TOOLS, '--permission-mode', 'dontAsk',
             '--disable-slash-commands', '--no-session-persistence', '--model', settings['guest_model'],
