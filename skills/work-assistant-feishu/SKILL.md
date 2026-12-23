@@ -11,6 +11,6 @@ description: 通过本地 Work Assistant 在飞书发送文字或展示卡片、
 | --- | --- |
 | 给具体对象发文字、卡片或引用回复，检查已发消息 | [消息、身份与回执](references/messages.md) |
 | 同步固定日报文档，发测试卡或已确认的正式卡 | [日报交付](references/daily.md) |
-| 启用或检查本人私聊和测试群里的 @，查看深度任务的答复 | [入站与验收](references/inbound.md) |
+| 启用或检查本人私聊和群内 @ 助理的答复，包括话题和访客提问 | [入站与验收](references/inbound.md) |
 
 发送前确定身份、目标和精确内容。每个逻辑请求只分配一次 request-id。跨会话交接时传递原 request-id、action/publication ID、目标和内容哈希，从共享 journal 继续。报告结果时区分服务端返回的 message_id、GET 核对的内容和接收人已读。
