@@ -60,11 +60,13 @@ def grammar_lines(count=50000, seed=15902):
         yield ''.join(parts)
 
 
-# Guard against catastrophic backtracking while leaving room for slower CI runners.
-MAX_CPU_S = 2.0
-# Doubling the input costs about 2x for linear work and 4x for quadratic work.
-# The 3.0 midpoint allows for timing noise under load.
-MAX_GROWTH = 3.0
+# Absolute CPU seconds per call only catch catastrophic backtracking. Linear
+# redaction of 2 MiB takes about 2-3 s on GitHub's Intel macOS runners.
+MAX_CPU_S = 10.0
+# The quadratic guard is relative. The input grows 16x from 128 KiB to 2 MiB,
+# so linear work grows about 16x and quadratic work about 256x. A 40x limit
+# sits between them with room for timing noise on shared runners.
+MAX_SPAN_GROWTH = 40.0
 
 SHAPES = ['token:/', 'password=/', '"token":"', r'\"token\":\"', 'token=(', 'a:', 'k: a[', 'token: a[',
           'k: a[[', 'eyJ_', '-----BEGIN A ']
@@ -130,13 +132,13 @@ class RedactionTests(unittest.TestCase):
         for size in (128*1024, 2**20, 2**21):
             line = sample(unit, size)
             samples = []
-            for _ in range(1 if size < 2**20 else 3):
+            for _ in range(3):
                 start = time.process_time()
                 operation(line)
                 samples.append(time.process_time() - start)
             times.append(statistics.median(samples))
             self.assertLess(times[-1], MAX_CPU_S, (unit, times))
-        self.assertLessEqual(times[-1], times[-2] * MAX_GROWTH, (unit, times))
+        self.assertLessEqual(times[-1], times[0] * MAX_SPAN_GROWTH, (unit, times))
 
     def test_pem_cost(self):
         self.check_cost('-----BEGIN A ', lambda line: wr.mask_pem([line]))
