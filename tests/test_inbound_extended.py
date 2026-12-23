@@ -225,7 +225,7 @@ class InboundExtended(unittest.TestCase):
             return ProcessResult(dumps(dict(saved_path=output.name, size_bytes=len(PNG), content_type='image/png')))
         output = self.root / 'test.part'
         cli = LarkCLI(self.conf['publisher'], fake)
-        cli.authenticated = True
+        cli.authenticate = Mock()
         cli.download_image('om_a', 'img_a', output)
 
     def due(self, r):
@@ -466,7 +466,10 @@ class InboundExtended(unittest.TestCase):
                 self.assertEqual(done['data']['status'], 'needs_user')
                 reply = self.replies[-1][2]
                 self.assertNotIn(r['id'], reply)
-                self.assertEqual(json.loads(reply)['elements'][-1]['text']['content'], guest.FAILURES['generic'][1])
+                if kind == 'bot':
+                    self.assertEqual(reply, '<at user_id="ou_other"></at> ' + guest.FAILURES['generic'][1])
+                else:
+                    self.assertEqual(json.loads(reply)['elements'][-1]['text']['content'], guest.FAILURES['generic'][1])
 
     def test_owner_final_strips_signature_before_freeze(self):
         signature = '—— 来自示例用户的 AI 助理'

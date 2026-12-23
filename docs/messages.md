@@ -78,7 +78,8 @@ POST 返回的 message_id 先落盘，然后 GET 此 ID，只在以下检查全�
 - GET 正好包含该 message_id，消息类型为 text，且未被撤回。
 - sender 类型为 app、id_type 为 app_id，ID 与原配置应用一致。
 - chat_id 与显式 chat_id 收件人一致；open_id 私聊则与 **POST 回执给出的 chat_id** 一致，不从 GET 猜测／补认。
-- `body.content` 的 JSON 文字与私有副本逐字一致，包括换行、空格和 Unicode。
+- 对于 `<at user_id="ou_example"></at>` 形式的文字提及，按顺序核对 GET 返回的每个 `@_user_1` 等占位符。每个占位符在 `mentions` 中必须唯一对应预期的 open ID。同一人可复用同一个占位符。
+- 其余文字与私有副本逐字一致，包括换行、空格和 Unicode。
 
 这验证的是应用发送者、chat 和消息正文，不表示接收人已读，更不验证文字陈述的业务真实性。open_id 回执缺失 chat_id 时保留已知 message_id 和 verification_pending；不会从 GET 反向“认领”目标。
 
@@ -134,8 +135,9 @@ The same `send` command also accepts `--card-file card.json` instead of `--text-
 It uses the same request ID, locks, durable intent and unknown-outcome rules. The
 bounded v1 format supports a blue title, plain text or balanced bold Markdown,
 dividers, notes and HTTPS URL buttons. The first element can be a `lark_md`
-div containing only `<at id=ou_example></at>`. GET verification resolves the
-mention key through `mentions` and checks the open ID. Other mention tags,
+div containing only `<at id=ou_example></at>`. One more standalone mention
+can introduce a section inside the card. GET verification resolves each
+mention key through `mentions` and checks the corresponding open ID. Other mention tags,
 callbacks, forms and bare URLs in text are rejected. Maximum source size
 remains 16 KiB. This does not authorize
 sending or updating an existing message by itself.

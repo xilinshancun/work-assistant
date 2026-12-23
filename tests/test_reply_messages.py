@@ -16,10 +16,14 @@ from work_assistant.util import digest, dumps
 def project_mentions(message):
     """Convert the expected open ID row into the keyed projection returned by GET."""
     projection = json.loads(message['body']['content'])
-    row = projection['elements'][0]
-    if row[0]['tag'] == 'at':
-        message['mentions'] = [dict(key='@_user_1', id=row[0]['open_id'], id_type='open_id')]
-        projection['elements'][0] = [dict(tag='at', user_id='@_user_1', user_name='Fixture')]
+    mentions = []
+    for row in projection['elements']:
+        if row[0]['tag'] == 'at':
+            key = '@_user_' + str(len(mentions)+1)
+            mentions.append(dict(key=key, id=row[0]['open_id'], id_type='open_id'))
+            row[0] = dict(tag='at', user_id=key, user_name='Fixture')
+    if mentions:
+        message['mentions'] = mentions
         message['body'] = dict(content=dumps(projection))
 
 
@@ -291,3 +295,43 @@ class ReplyMessageTests(unittest.TestCase):
                 confirm=True, process=process, reply_to_message_id='om_source')
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(sum(argv[1:3] == ['api', 'POST'] for argv, _ in calls), 1)
+
+    def test_text_mentions_in_existing_topic_verify_by_key_and_exact_remainder(self):
+        source=next(iter(self.transport.sources))
+        self.transport.sources[source]['thread_id']='omt_topic'
+        self.transport.relation['thread_id']='omt_topic'
+        for i,ids in enumerate([['ou_guest1'],['ou_guest1','ou_owner'],['ou_guest1','ou_guest1']]):
+            with self.subTest(ids=ids):
+                expected=' 中文\n'.join('<at user_id="'+x+'"></at>' for x in ids)+' 正文…'
+                self.source.write_text(expected)
+                keys={'ou_guest1':'@_user_1','ou_owner':'@_user_23'}
+                observed=' 中文\n'.join(keys[x] for x in ids)+' 正文…'
+                entries=[dict(key=keys[x],id=x,id_type='open_id',name='display') for x in set(ids)]
+                self.transport.message_changes=dict(body=dict(content=dumps(dict(text=observed))),mentions=entries)
+                result=self.send('at-topic-'+str(i),thread=True,expected_thread_id='omt_topic')
+                self.assertEqual(result['status'],'completed')
+                self.assertTrue(result['checks']['text'])
+                self.assertTrue(result['checks']['reply_thread'])
+
+    def test_text_mention_mismatch_never_verifies_or_posts_again(self):
+        expected='<at user_id="ou_guest1"></at> body'
+        self.source.write_text(expected)
+        observed='@_user_1 body'
+        entry=dict(key='@_user_1',id='ou_guest1',id_type='open_id')
+        result=self.send('at-wrong')
+        self.assertEqual(result['status'],'verification_pending')
+        for value,entries in [(observed,None),(observed,[entry,entry]),(observed,[dict(entry,id='ou_other')]),
+                              (observed,[dict(entry,id_type='union_id')]),(observed,[dict(entry,key='@_user_3')]),
+                              (observed+' ',[entry]),(observed+'@_user_1',[entry]),(expected,[entry])]:
+            self.transport.message_changes=dict(body=dict(content=dumps(dict(text=value))),mentions=entries)
+            self.assertFalse(self.inspect(result)['checks']['text'])
+        self.transport.message_changes=dict(body=dict(content=dumps(dict(text=observed))),mentions=[entry])
+        self.assertEqual(self.inspect(result)['status'],'completed')
+        self.assertEqual(len(self.transport.posts()),1)
+
+    def test_other_text_at_shapes_do_not_gain_projection_support(self):
+        entry=dict(key='@_user_1',id='ou_guest1',id_type='open_id')
+        for value in ('<at user_id="ou_guest1">Name</at>','<at id=ou_guest1></at>',
+                      '<at user_id="all"></at>','<at user_id="ou_'+'a'*201+'"></at>'):
+            self.assertFalse(messages.matches_text_projection(value,dict(text='@_user_1'),[entry]))
+        self.assertTrue(messages.matches_text_projection('plain @_user_1',dict(text='plain @_user_1'),None))

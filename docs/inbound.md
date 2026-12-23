@@ -70,6 +70,7 @@ The read root cannot equal, contain or sit inside the `guest-runs` directory.
   "guest_model": "example-model",
   "guest_owner_label": "Alex", "guest_project_label": "示例项目",
   "guest_card_note": "",
+  "owner_escalation": true, "owner_escalation_max_per_hour": 6,
   "guest_read_exclude": ["scratch"], "guest_read_deny": [],
   "guest_read_cache_ttl_s": 120, "guest_search_budget_s": 20,
   "guest_timeout_s": 300, "max_inflight_guest": 2,
@@ -101,6 +102,38 @@ The listener rejects
 All three optional fields accept printable strings of up to 32 characters
 after trimming spaces. Line breaks, `<` and `>` are forbidden. Keep actual
 values in private configuration. These fields grant no access.
+
+**Decisions for the owner.** A guest answer can flag parts that only the
+owner can approve, supply or carry out. The guest prompt tells the assistant
+to list requests for commitments and to leave acceptance or approval to the
+owner. For example, if a guest asks who can
+sign off on a date, the answer can list “确认签字人” under the owner's
+mention. The listener sends the owner a separate “待你确认” DM after the
+group attempt, even if it cannot verify the group reply. Whether Feishu
+notifies a person when a PATCH adds a mention remains unverified. The DM
+provides a separate notification channel.
+
+The DM includes the group, message time, asker role, up to 300 characters
+of the question, the items and an “打开群聊” button. It flags an unconfirmed
+group send. An unambiguous parent or root match in the local outgoing
+journal can add a session prefix. The button opens the source group.
+
+- `owner_escalation` defaults to `true`. The listener takes the owner mention
+  and DM recipient only from the trusted `owner_open_id`. The display label
+  defaults to “负责人”. `group_mention_back` controls only the asker mention.
+- `owner_escalation_max_per_hour` defaults to 6 across all groups and topics.
+  Each frozen forwarding intent counts for one hour, even if delivery fails
+  or remains unknown. Set the cap to zero or the switch to `false` to keep
+  the list in the group without mentioning or messaging the owner.
+- The listener reads only a final block in the guest model's answer. It
+  displays up to five items as plain text. Treat them as model suggestions.
+  They cannot select recipients, authorize work or launch a task. The
+  guest keeps read-only access.
+
+The settings hash excludes both forwarding options. The listener freezes
+the decision with the group answer. `inbound inspect` shows the decision,
+intent and DM receipt. An uncertain DM is never retried. Group history
+includes the items and DM status. A failed DM leaves the group answer intact.
 
 Numeric values shown are defaults. The journal counts accepted events.
 Excess requests get no reply.
@@ -285,8 +318,10 @@ cannot change project, recipients, providers or authority.
 Inside a Feishu topic, the usual sender, scope and mention rules still apply.
 The listener binds replies and reactions to the triggering message, including
 a topic's first post with a `thread_id` and no `root_id`. The source must match
-the event's topic before a reply or reaction. Quoted replies still use
-`reply_in_thread=false` because Feishu keeps replies inside the existing topic.
+the event's topic before a reply or reaction. Quoted cards use
+`reply_in_thread=false` because Feishu keeps them inside the existing topic.
+Text answers to bots set `reply_in_thread=true` in a topic and false in the
+main group.
 The listener checks the same thread ID on the reply and on every card update,
 including “已回复” and “结果待确认”. History headers include “话题” and the ID suffix.
 
@@ -336,6 +371,10 @@ The listener uses this zone for message times in prompts, group history
 filenames and headers, and Paseo workspace names. It excludes `timezone`
 from the settings hash, so changing it lets pending work continue and
 leaves frozen replies intact.
+
+**Upgrade and rollback.** Earlier versions included an explicit `timezone`
+in the hash. Add the key in the same restart that deploys this version.
+Remove it before rolling back to code from before round 12.
 
 When DSH runs, it returns only `wa.inbound.v1` with exact `schema,decision,answer,confidence,reason`
 fields. Tool use, malformed JSON, nonfinite/low confidence or failure escalates.
@@ -454,14 +493,28 @@ the original format.
 Quick notes state that no project state was queried and no operation executed.
 Deep notes distinguish completed analysis from a result needing confirmation;
 isolated unapplied changes are explicitly labeled as not applied or merged.
-Guest answers always use cards. Guest and card-mode answers strip HTTP(S) schemes.
-In groups and topics, each card starts with a mention of the person who
-asked, including the first progress card and any notices. The listener uses
-the sender's open ID from the event and escapes mentions in model output.
-It never mentions bots or adds mentions in DMs. Set `group_mention_back=false`
-to disable this. The first card freezes the choice for the event. GET
-verification checks that the mention key resolves to the expected open ID.
-Whether a PATCH notifies that person again remains unverified.
+Guest and card-mode answers strip HTTP(S) schemes. In groups and topics
+the listener mentions the asker by default, using the original sender's
+open ID. It escapes mentions in model output. DMs contain no mentions.
+
+- People get a card that quotes the question. The initial progress card
+  and any notices start with the asker mention. The answer usually replaces
+  the progress card. Whether a PATCH notifies that person again is unverified.
+- Bots subscribed only to mentions need a new message that mentions them.
+  Card updates produce no new message event. For new bot or app questions,
+  the listener acknowledges with a reaction and sends one quoted text
+  answer starting with the bot mention. It sends no progress card or ticks.
+  The answer can also mention the owner for a decision. GET verification
+  checks each mention key against the expected open ID and compares all
+  remaining text exactly.
+- The per-bot window and consecutive-message limits apply before any
+  reaction or reply. Once a chain reaches `bot_max_consecutive`, even
+  alternating bots receive no further mentions until the chain resets.
+  Bots never receive correction notices.
+
+Set `group_mention_back=false` to disable the asker mention. This can keep
+a bot from receiving the answer. Delivery modes and mentions already frozen
+before the upgrade stay unchanged.
 
 Group failure messages direct the owner to local records. Agent and event
 IDs remain in the journal and in the owner's private diagnostics.
@@ -492,12 +545,12 @@ send intent stores that same delivery context. Legacy frozen plans/intents witho
 delivery fields retain their original ordinary-send behavior. Completed/unknown
 old actions are not migrated or replayed.
 
-Group mentions and owner DMs default to a quoted progress card. Choose
+People in groups and the owner in DMs default to a quoted progress card. Choose
 `group_ack_policy=card` to keep a main-group exchange in the main group and
 a topic exchange in its topic. The legacy `thread` option opens a topic for
 a deep-task acknowledgement in the main group and can move the answer
 there too. Use `none` to omit the acknowledgement or `reaction` for an emoji.
-In every mode, the group answer is a card.
+In every mode, people in groups receive the answer as a card.
 
 With `p2p_ack_policy=card` (default), even a quick answer replaces the verified
 DM progress card. The same PATCH fallback and unknown-outcome rules apply.
@@ -527,35 +580,46 @@ For new cards, one last frame shows “正在处理 · 已超过 N 分钟” onc
 count limit is reached or the combined time budget expires. With defaults
 the budget is 40 × 15 seconds plus 120 × 60 seconds, or 130 minutes.
 Cards created before slow updates were introduced stop at the original
-fast limit and receive no last frame.
+fast limit or once the combined time budget has passed. They receive no
+last frame.
 
-The bot needs message update permission. Paseo tool log reads use
-`thinking_tick_timeout_s` (15 seconds by default). Progress PATCH calls
-use the shorter of that timeout and the configured CLI timeout.
+The bot needs message update permission. Paseo tool log reads and progress
+PATCH calls use the shorter of `thinking_tick_timeout_s` (15 seconds by
+default) and the corresponding CLI timeout.
 If the initial group POST is known never to have started, the listener tries
 a reaction. An unverified initial card or progress update stops further
 updates and leaves the answer as a separate quoted reply.
 
 With `group_final_delivery` set to `patch` (the default), the answer replaces
 the verified progress card in place using `messages.update_card`. This
-produces no new receive event. If preflight proves
-the PATCH never started, the listener sends one separate quoted reply using
-`inbound:KEY:final-reply`. After an interrupted preflight, a missing
-receipt requires checking the shared journal. The fallback is allowed only
-when no update intent exists and the action is absent or still in a known
-pre-send state with no acknowledgement or pending request. An uncertain final
-PATCH leaves `final_unknown` and never triggers a replacement POST or PATCH.
+produces no new receive event. If the journal proves the PATCH never started,
+the listener retries the same request ID and frozen card after 2, 5 and 10
+seconds. It processes other events between attempts and keeps the retry
+count across restarts. Before each attempt, it checks for an absent action
+or a known pre-send state without an update intent, acknowledgement or
+pending request. If all three retries also fail before PATCH starts, the listener sends
+one separate quoted reply using `inbound:KEY:final-reply`.
+An uncertain PATCH leaves `final_unknown` and stops further delivery.
 
-Set `group_final_delivery` to `new_message` to send a new quoted reply.
-The reply mentions only human askers. Bots subscribed only to mentions will
-miss it. After verifying the reply, the listener changes the
-progress card to “已回复”. If delivery is uncertain, it tries once to mark
-the card “结果待确认”. Neither update can resend the answer.
+For human askers, set `group_final_delivery` to `new_message` to send a
+separate quoted reply from the start. In either separate-reply case, the
+listener marks the progress card “已回复” after verifying the answer. This
+update has its own retry count and the same preflight safeguards. If the
+answer is uncertain, it tries once to mark the card “结果待确认”. Neither
+update can resend the answer.
+
+The bot's read-only CLI authentication checks (`config show` and
+`GET /bot/v3/info`) each allow two retries after 1 and 3 seconds, subject
+to the request deadline. An app or brand mismatch stops the check immediately.
+The process reuses a successful check for 10 minutes for the same CLI binary,
+arguments, profile, configuration directory and app ID. It never caches a
+failed check or repeats an uncertain publication request.
 
 The event freezes its delivery choice. The listener reads `guest_card_note`
 when it builds the final card. Delivery and mention preferences, tick settings and
-`guest_card_note` are excluded from the authority hash. Other guest settings,
-rate limits and image settings affect that hash. Finish pending work before
+`guest_card_note` are excluded from the authority hash. Apart from the owner
+forwarding options, guest settings, sender rate limits and image settings
+affect that hash. Finish pending work before
 changing them.
 
 With `reaction`, a newly accepted group event freezes its `ack_mode` and trusted
@@ -577,10 +641,10 @@ authentication, source/list preflight, POST and GET readback. Each CLI call gets
 only the remaining time; process cleanup and local journal writes may add a short
 tail. Final-answer sends retain their normal timeout. A preflight deadline ends
 without POST; a deadline after POST intent remains unknown and is never replayed.
-Within that same budget, at most one GET may be retried when the CLI explicitly
-reports `ok=false` and `network/transport`. No POST, identity/validation rejection,
-unstructured error or ordinary CLI call receives this retry. The retry gets only
-the remaining time; an exhausted budget cannot start another subprocess.
+The reaction flow allows one GET retry for an explicit `network/transport`
+error within that budget. A bot authentication GET that uses this allowance
+counts toward the authentication retry limit above. The two limits never
+stack on the same read. The reaction flow never retries a POST.
 Diagnostics record only a fixed phase, error category, elapsed time and read retry
 count, never raw CLI stderr. A failed reaction can leave no visible acknowledgement; the answer still
 continues, so this budget does not guarantee that the emoji will appear during an

@@ -16,6 +16,8 @@
     "group_ack_policy": "card",
     "group_final_delivery": "patch",
     "group_mention_back": true,
+    "owner_escalation": true,
+    "owner_escalation_max_per_hour": 6,
     "p2p_ack_policy": "card",
     "thinking_tick_s": 15,
     "thinking_max_ticks": 40,

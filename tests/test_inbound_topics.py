@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import test_inbound as base
 import test_inbound_extended as ext
+from test_inbound_recovery import drain_retries
 import test_reactions
 from work_assistant import inbound, messages, reactions
 from work_assistant.config import load
@@ -277,12 +278,49 @@ class Topics(unittest.TestCase):
         self.assertNotEqual(r['data']['ack_reaction_receipt']['status'],'completed')
         self.assertEqual(cli.posts(),[])
 
-    def test_patch_preflight_interrupted_then_only_one_new_reply(self):
+    def test_verified_progress_then_final_auth_failure_retries_in_place(self):
+        source=json.loads(base.event())['message_id']
+        transport=TopicTransport(self.store,source,TOPIC)
+        settings=load(self.root/'blank.json')['publisher']
+        original=messages.update_card
+        attempts=[]
+        def update(store,cfg,parent,request,path,**kw):
+            if request.endswith(':final'):
+                attempts.append((parent,request,Path(path).read_bytes()))
+                if len(attempts)==1:raise APIError('auth preflight')
+            return original(store,settings,parent,request,path,transport=transport,**kw)
+        def post(store,cfg,*args,**kw):
+            return messages.send(store,settings,*args,transport=transport,**kw)
+        self.engine.sender=self.engine._send
+        with patch.dict(os.environ,dict(FEISHU_APP_ID='cli_fixture',FEISHU_APP_SECRET='fixture-only')), \
+             patch.object(inbound,'send_message',post),patch.object(messages,'update_card',update):
+            # A previously accepted bot event still has its original card plan.
+            r=self.accept(**TOPIC,sender_id='ou_other',sender_type='bot')
+            r['data'].pop('bot_reply')
+            self.store.update_record(r['id'],r['data'])
+            r=self.engine.acknowledge(r)
+            for _ in range(3):
+                r=self.engine.tick(self.due(r))
+            self.assertEqual(r['data']['progress-3_receipt']['verification_status'],'verified')
+            r=self.engine.final(r,'answer')
+            self.assertEqual(r['data']['status'],'finalizing')
+            self.assertIsNone(messages._find(self.store,messages._action_id(attempts[0][1])))
+            engine=self.new_engine()
+            engine.sender=engine._send
+            done=drain_retries(engine,self.store.get(r['id']))['data']
+            self.assertEqual(done['status'],'completed')
+            self.assertEqual(attempts,[attempts[0]]*2)
+            self.assertNotIn('final-reply_intent',done)
+            self.assertEqual(len(transport.posts()),1)
+            self.assertEqual(sum(m=='PATCH' for m,_,_ in transport.calls),4)
+            self.assertEqual(done['final_receipt']['message_id'],done['thinking_receipt']['message_id'])
+
+    def test_patch_preflight_interrupted_then_retry_same_action(self):
         transport=TopicTransport(self.store,'om_synthetic',TOPIC)
         settings=load(self.root/'blank.json')['publisher']
         original=messages.update_card
         def update(store,cfg,parent,request,path,**kw):
-            transport.get_error=KeyboardInterrupt() if request.endswith(':final') else None
+            transport.get_error=KeyboardInterrupt() if not kw.get('retry_preflight_hash') else None
             try:
                 return original(store,settings,parent,request,path,transport=transport,**kw)
             finally:
@@ -304,13 +342,13 @@ class Topics(unittest.TestCase):
             self.assertFalse(self.store.records('message_update_intent'))
             engine=self.new_engine()
             engine.sender=engine._send
-            done=engine.advance(saved)
+            done=drain_retries(engine,engine.advance(saved))
             self.assertEqual(done['data']['status'],'completed')
-            self.assertEqual(done['data']['final-reply_intent']['request_id'],request+'-reply')
+            self.assertEqual(done['data']['final_receipt']['request_id'],request)
             self.assertTrue(done['data']['final_receipt']['checks']['reply_thread'])
             engine.advance(done)
-            self.assertEqual(len(transport.posts()),2)
-            self.assertFalse(any(method=='PATCH' for method,_,_ in transport.calls))
+            self.assertEqual(len(transport.posts()),1)
+            self.assertEqual(sum(method=='PATCH' for method,_,_ in transport.calls),1)
 
     def test_unknown_patch_requires_positive_preflight_evidence(self):
         r=self.engine.advance(self.accept(**TOPIC))
@@ -333,7 +371,7 @@ class Topics(unittest.TestCase):
         self.store.record('message_update_intent',dict(action_id=ident))
         self.assertFalse(check(r,receipt))
 
-    def test_hard_kill_preflight_before_receipt_fallback_exactly_once(self):
+    def test_hard_kill_preflight_before_receipt_resume_only_unsent(self):
         for index,state in enumerate(('preparing','missing','sending')):
             self.paseo.matches=[]
             self.engine=self.new_engine()
@@ -360,13 +398,13 @@ class Topics(unittest.TestCase):
             self.assertIn('final_intent',frozen['data'])
             self.assertNotIn('final_receipt',frozen['data'])
             before=len(self.replies)
-            done=self.new_engine().advance(frozen)
+            done=drain_retries(self.new_engine(),self.new_engine().advance(frozen))
             self.new_engine().advance(done)
             self.assertEqual(len(self.replies)-before,int(state!='sending'))
             if state=='sending':
                 self.assertEqual(done['data']['status'],'final_unknown')
             else:
                 self.assertEqual(done['data']['status'],'completed')
-                self.assertEqual(self.replies[-1][0],request+'-reply')
-                delivery=done['data']['final-reply_intent']['delivery']
+                self.assertEqual(self.replies[-1][0],request)
+                delivery=done['data']['final_intent']['delivery']
                 self.assertEqual(delivery['expected_thread_id'],TOPIC['thread_id'])

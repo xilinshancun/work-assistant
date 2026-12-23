@@ -64,7 +64,7 @@ class Paseo:
 
     def tool_logs(self,bid,cwd):
         return self._output(['logs',agent_id(bid),'--filter','tools','--tail','40'],cwd,
-                            timeout=self.settings.get('thinking_tick_timeout_s',15))
+                            timeout=min(self.settings.get('thinking_tick_timeout_s',15),self.settings['cli_timeout']))
 
     def call(self,args,cwd,mutating=False):
         output=self._output(args,cwd,mutating)

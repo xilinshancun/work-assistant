@@ -13,7 +13,7 @@ python3 -m work_assistant.messages --config "$WA_CONFIG" inspect "$ACTION_ID"
 
 - **引用回复**使用 bot 身份、原 chat_id 和 `--reply-to-message-id`。用户指定话题时加 `--reply-in-thread`。以回执里的实际位置为准，位置差异不会触发补发。
 - **更新已发 bot 卡片**使用 `update-card` 和已核验的原 action ID。本人发送的卡片如需发修订稿，是发往明确目标的新消息。
-- **回读**核对发送身份、目标与文字或卡片可读内容。GET 可能拆分 Markdown 文本，按钮 URL 和视觉样式以冻结的请求、单独的界面核验为准。
+- **回读**核对发送身份、目标与文字或卡片可读内容。文字中的 `<at user_id="ou_example"></at>` 可回读核验。助理按顺序核对每个提及对应的 open ID，逐字核对其余内容。GET 可能拆分 Markdown 文本，按钮 URL 和视觉样式以冻结的请求、单独的界面核验为准。
 - **恢复**时保留原请求。已有 message_id 的 `verification_pending` 使用 `inspect`。结果未知且缺少 ID 时，记录阻塞，不能换键补发。只有明确记录为发送前认证失败、请求从未发出的原 `send`，才可带依据使用 `--retry-preflight --reason` 预览并显式确认。
 
 支持的卡片格式、表情、更新窗口和人工解除条件见[消息命令](https://github.com/xilinshancun/work-assistant/blob/main/docs/messages.md)。

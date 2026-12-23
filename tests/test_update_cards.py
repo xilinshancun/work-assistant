@@ -62,6 +62,46 @@ class UpdateCardTests(unittest.TestCase):
         return messages.update_card(self.store, self.settings, action or self.original["action_id"], request,
                                     self.card_file, confirm=confirm, transport=self.http)
 
+    def test_patch_adds_owner_mention_in_middle_and_rejects_raw_echo(self):
+        self.prepare()
+        div = dict(tag='div',text=dict(tag='plain_text',content='Answer'))
+        hr = dict(tag='hr')
+        at = dict(tag='div',text=dict(tag='lark_md',content='<at id=ou_owner></at>'))
+        self.changed['elements'] = [CARD['elements'][-1], hr, div, hr, at, div]
+        self.card_file.write_text(dumps(self.changed))
+        result = self.update()
+        self.assertEqual(result['verification_status'],'verified')
+        self.get_changes = dict(body=dict(content=dumps(self.changed)),mentions=None)
+        check = messages.inspect(self.store,self.settings,result['action_id'],transport=self.http)
+        self.assertFalse(check['checks']['content'])
+
+    def test_preflight_resume_rechecks_frozen_hash_and_update_boundary_under_lock(self):
+        self.prepare()
+        self.get_changes = dict(deleted=True)
+        failed = self.update()
+        self.assertEqual(failed["verification_status"], "not_updated")
+        self.get_changes = {}
+        self.assertTrue(self.update()["no_op"])
+        def resume(expected):
+            return messages.update_card(self.store, self.settings, self.original["action_id"],
+                                        failed["request_id"], self.card_file, confirm=True,
+                                        transport=self.http, retry_preflight_hash=expected)
+        before = len(self.calls)
+        with self.assertRaises(messages.MessageError):
+            resume(digest("changed"))
+        ident = failed["action_id"]
+        action = self.store.get(ident)["data"]
+        for changes in (dict(send_acknowledged=True), dict(pending={"method":"PATCH"}),
+                        dict(status="outcome_unknown"), dict(status="sending")):
+            self.store.update_record(ident, dict(action, **changes))
+            with self.assertRaises(messages.MessageError):
+                resume(failed["text_sha256"])
+        self.store.update_record(ident, action)
+        self.store.record("message_update_intent", {"action_id":ident})
+        with self.assertRaises(messages.MessageError):
+            resume(failed["text_sha256"])
+        self.assertEqual(len(self.calls), before)
+
     def test_verify_mention_before_and_after_patch(self):
         at = dict(tag='div', text=dict(tag='lark_md', content='<at id=ou_guest1></at>'))
         with patch.dict(CARD, elements=[at] + CARD['elements']):

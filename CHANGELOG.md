@@ -6,6 +6,13 @@ workflow can publish; normal test CI never uploads to a registry.
 
 ## Unreleased
 
+- Forward guest questions that need an owner decision by DM and mention the
+  owner in the group answer. The DM provides a separate notification because
+  notification on a PATCH-added mention remains unverified. Items are plain
+  model text. Only `owner_open_id` selects the owner for
+  both channels. `owner_escalation` defaults to true and
+  `owner_escalation_max_per_hour` defaults to six across all chats.
+
 - Move the standalone `technical-writing` and `performance-optimization` skills
   to [ai-native-playbook](https://github.com/xilinshancun/ai-native-playbook),
   which keeps their history. Agents in this repository still follow them for
@@ -34,14 +41,21 @@ workflow can publish; normal test CI never uploads to a registry.
 - Raise the event line limit from 64 KiB to 1 MiB. Skip oversized lines
   and keep listening.
 - Accept image messages and images in posts. Flag unreadable images in replies.
-- Mention the person who asked in group and topic replies. Set
-  `group_mention_back=false` to opt out. Bots never get a mention.
+- Mention the asker in group and topic replies. Set `group_mention_back=false`
+  to opt out.
+- Send bot askers one new quoted text reply with a mention. Bots subscribed
+  to mentions miss card updates. People still get an updated card. The
+  consecutive bot limit stops reply loops before another mention is sent.
+- Verify text mentions by matching each GET key to its expected open ID.
 - Default `group_ack_policy` to `card`. Set it to `thread` to keep the previous
   topic acknowledgement. Group answers to people always use cards.
 - Show a progress card by default in owner DMs. Set `p2p_ack_policy=text`
   to keep separate text acknowledgements for deep tasks.
 - Replace the verified progress card with the answer by default. Choose
   `group_final_delivery=new_message` for a separate group reply.
+- Retry a failed progress-card preflight before sending a separate answer.
+  Mark the original card “已回复” when the separate answer is verified.
+  Uncertain writes are never retried.
 - Show recent steps and elapsed time on progress cards. Long tasks switch to
   less frequent updates.
 - Accept deep answers up to 20,000 characters and flag shortened replies.

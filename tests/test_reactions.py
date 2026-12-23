@@ -270,6 +270,17 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(result['diagnostic']['phase'],'source')
         self.assertEqual(result['diagnostic']['error_type'],'cli_failed')
 
+    def test_auth_retries_do_not_stack_or_overrun_reaction_budget(self):
+        for index, durations in enumerate(([1,1,1,1], [1,9])):
+            cli=FakeCLI(self)
+            cli.failures[('GET','/open-apis/bot/v3/info')]=[transport_error()]*4
+            timed=TimedCLI(cli,durations)
+            result=reactions.add(self.store,self.settings,'auth-limit-'+str(index),'oc_fixture','om_source',
+                                 confirm=True,process=timed,budget_s=10,clock=timed.clock)
+            self.assertEqual(result['status'],'failed')
+            self.assertEqual(len(cli.calls),len(durations))
+            self.assertEqual(cli.posts(),[])
+
     def test_network_result_at_deadline_does_not_start_read_retry(self):
         self.cli.failures[('GET','/open-apis/im/v1/messages/om_source')]=[transport_error()]
         timed=TimedCLI(self.cli,[1,1,8])

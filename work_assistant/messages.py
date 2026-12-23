@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from . import config
-from .message_cards import parse_card, card_projection, matches_card_projection, mention_id
+from .message_cards import parse_card, card_projection, matches_card_projection, mention_id, matches_mention_key
 from .feishu import APIError, AmbiguousError, BASE, http, make_client
 from .process import TerminationRequested, termination_guard
 from .store import Busy, Store
@@ -223,6 +223,26 @@ def _remote_resources(data):
     return []
 
 
+TEXT_AT = re.compile(r'<at user_id="(ou_[A-Za-z0-9_-]{1,200})"></at>')
+GET_AT = re.compile(r'(@_user_[0-9]+)')
+
+
+def matches_text_projection(expected, content, mentions):
+    if type(content) is not dict or set(content) != {'text'} or type(content['text']) is not str:
+        return False
+    # Capturing splits preserve all intervening text without a placeholder
+    # that could itself occur in the sender's text.
+    sent = TEXT_AT.split(expected)
+    if any(re.search(r'<at\b', part, re.I) for part in sent[::2]):
+        return False
+    if len(sent) == 1:
+        return content['text'] == expected
+    received = GET_AT.split(content['text'])
+    return (sent[::2] == received[::2] and
+            all(matches_mention_key(key, mentions, target)
+                for key, target in zip(received[1::2], sent[1::2])))
+
+
 def _readback(store, record, client, persist=True):
     data = record["data"]
     def save(**changes):
@@ -251,10 +271,10 @@ def _readback(store, record, client, persist=True):
         if card is not None:
             # Raw card echoes cannot establish a resolved mention identity.
             matched = matches_card_projection(card, content, message.get("mentions"))
-            if not matched and not mention_id(card["elements"][0]):
+            if not matched and not any(mention_id(e) for e in card["elements"]):
                 matched = content == card
         else:
-            matched = type(content) is dict and set(content) == {"text"} and content["text"] == expected
+            matched = matches_text_projection(expected, content, message.get("mentions"))
         checks = {"message_id": message.get("message_id") == data["message_id"],
                   "sender": (type(sender) is dict and sender.get("sender_type") == ("user" if user else "app")
                              and sender.get("id_type") == ("open_id" if user else "app_id")
@@ -478,8 +498,23 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
         return _receipt(_readback(store, record, client))
 
 
+def patch_not_sent(store, request_id, parent):
+    """Prove that this exact request never crossed the durable PATCH boundary."""
+    ident = _action_id(request_id)
+    record = _find(store, ident)
+    if any(row["data"].get("action_id") == ident for row in store.records("message_update_intent")):
+        return False
+    if record is None:
+        return True
+    data = record["data"]
+    return (data.get("operation") == "update_card" and data.get("request_id") == request_id
+            and data.get("update_parent") == parent and data.get("send_acknowledged") is False
+            and data.get("pending") is None and (data.get("status") == "preparing" or
+                 (data.get("status") == "failed" and data.get("verification_status") == "not_updated")))
+
+
 def update_card(store, settings, action_id, request_id, card_file, confirm=False,
-                transport=http, base=BASE, process=None):
+                transport=http, base=BASE, process=None, *, retry_preflight_hash=None):
     """One explicit replacement of a known current card, never a new message POST."""
     _settings(settings)
     _id(action_id, "action ID")
@@ -509,7 +544,12 @@ def update_card(store, settings, action_id, request_id, card_file, confirm=False
         if record and (record["data"].get("operation") != "update_card" or record["data"].get("update_parent") != action_id
                        or record["data"]["text_sha256"] != text_hash):
             raise MessageError("request-id already belongs to a different action/target/content")
-        if record:
+        if retry_preflight_hash is not None:
+            # Recheck under the same request and remote locks used to start PATCH.
+            if (not confirm or retry_preflight_hash != text_hash
+                    or not patch_not_sent(store, request_id, action_id)):
+                raise MessageError("cannot prove this frozen update is safe to resume")
+        elif record:
             return _receipt(_recover(store, record), no_op=True) if confirm else dict(_receipt(record), status="dry_run", confirm_required=True)
         original = store.get(action_id)
         old = original["data"]
@@ -526,8 +566,14 @@ def update_card(store, settings, action_id, request_id, card_file, confirm=False
                     request_id=request_id, uuid=str(uuid.uuid5(uuid.NAMESPACE_URL, "wa.update-card:" + request_id)),
                     msg_type="interactive", text_sha256=text_hash, source_artifact=artifact, status="preparing",
                     verification_status="not_updated", send_acknowledged=False, pending=None)
-        with store.transaction():
-            record = store.record(KIND, data, ident=ident)
+        if record:
+            if any(record["data"].get(key) != value for key, value in data.items()
+                   if key not in ("status", "verification_status")):
+                raise MessageError("update preflight target or artifact changed")
+            record = _save(store, record, status="preparing", verification_status="not_updated", error=None)
+        else:
+            with store.transaction():
+                record = store.record(KIND, data, ident=ident)
         try:
             client = make_client(dict(settings), transport=transport, base=base, process=process)
             if client.app_id() != old["expected_sender_app_id"]:

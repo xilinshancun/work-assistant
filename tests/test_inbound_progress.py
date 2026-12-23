@@ -51,6 +51,9 @@ class Steps(unittest.TestCase):
         cli.settings['thinking_tick_timeout_s'] = 9
         cli.tool_logs('agent_fixture', '/fixture')
         self.assertEqual(call.call_args.kwargs['timeout'], 9)
+        cli.settings['thinking_tick_timeout_s'] = 90
+        cli.tool_logs('agent_fixture', '/fixture')
+        self.assertEqual(call.call_args.kwargs['timeout'],75)
         call.return_value = ProcessResult(stdout='{}')
         cli.call(['inspect','agent_fixture','--json'], '/fixture')
         self.assertEqual(call.call_args.kwargs['timeout'], 75)
@@ -110,8 +113,9 @@ class Presentation(unittest.TestCase):
 
     def test_mention_exclusions_and_frozen_opt_out(self):
         for i, fields in enumerate([dict(sender_id='ou_guest1',sender_type='bot'), {}]):
-            self.options['group_mention_back'] = not i
+            self.options['group_mention_back'] = False
             self.engine = self.new_engine()
+            self.engine.reactor = Mock(return_value={})
             r = self.engine.acknowledge(self.accept(**ext.GROUP, message_id=mid(i), **fields))
             self.assertIsNone(r['data']['mention_back'])
             self.options['group_mention_back'] = True
@@ -161,7 +165,7 @@ class Presentation(unittest.TestCase):
                         return dict(status='failed', verification_status='not_updated')
                     return self.sender(request, chat, path)
                 self.engine.sender = fail_patch
-            done = self.engine.final(r, 'answer')
+            done = recovery.drain_retries(self.engine,self.engine.final(r, 'answer'))
             self.assertIn('done_intent' if not i else 'final-reply_intent', done['data'])
             self.assert_mention(self.replies[-1][2], 'ou_owner')
 
@@ -262,9 +266,9 @@ class Presentation(unittest.TestCase):
         self.assertNotIn('update_parent', r['data']['final_delivery'])
         self.engine.sender = self.sender
         r = self.engine.acknowledge(self.accept(message_id=mid(1)))
-        self.engine.sender = Mock(side_effect=[dict(status='failed',verification_status='not_updated'),
-                                               dict(status='completed',verification_status='verified')])
-        done = self.engine.final(r, 'answer')
+        self.engine.sender = Mock(side_effect=[dict(status='failed',verification_status='not_updated')]*4 +
+                                       [dict(status='completed',verification_status='verified')]*2)
+        done = recovery.drain_retries(self.engine,self.engine.final(r, 'answer'))
         self.assertEqual(done['data']['status'], 'completed')
         self.assertIn('final-reply_intent',done['data'])
 

@@ -4,7 +4,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from work_assistant.config import load, doctor
 from work_assistant.feishu import publish, reconcile, make_client, Feishu, APIError, AmbiguousError
 from work_assistant.lark_cli import LarkCLI
@@ -357,6 +357,62 @@ class LarkCLITests(Base):
         with patch.dict(os.environ, {"WA_APPROVED_MEMBER": "oc_group"}), self.assertRaises(APIError):
             client.destination()
 
+    def test_read_preflights_retry_independently_but_ambiguous_patch_does_not(self):
+        calls = []
+        def process(argv, *args, **kwargs):
+            stage = "config" if argv[-2:] == ["config", "show"] else argv[argv.index("api")+1]
+            calls.append(stage)
+            if calls.count(stage) <= 2:
+                return ProcessResult(timed_out=True)
+            payload = (dict(appId="cli_fixture", brand="feishu") if stage == "config"
+                       else dict(ok=True, identity="bot", data={}))
+            return ProcessResult(stdout=json.dumps(payload))
+        with patch("work_assistant.lark_cli.time.sleep") as sleep:
+            with self.assertRaises(AmbiguousError):
+                LarkCLI(self.settings, process).request("PATCH", "/im/v1/messages/fixture", {})
+        self.assertEqual(calls, ["config"]*3 + ["GET"]*3 + ["PATCH"])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0]>=1], [1,3,1,3])
+
+    def test_auth_cache_expires_and_is_bound_to_profile_directory_app_and_binary(self):
+        calls = []
+        app = self.settings["expected_app_id"]
+        def process(argv, *args, **kwargs):
+            calls.append(argv)
+            payload = (dict(appId=app, brand="feishu") if argv[-2:] == ["config", "show"]
+                       else dict(ok=True, identity="bot", data={}))
+            return ProcessResult(stdout=json.dumps(payload))
+        with patch("work_assistant.lark_cli.time.monotonic", return_value=1000) as clock:
+            first = LarkCLI(self.settings, process)
+            first.authenticate()
+            clock.return_value = 1599
+            LarkCLI(self.settings, process).authenticate()
+            self.assertEqual(len(calls), 2)
+            clock.return_value = 1600
+            first.authenticate()
+            self.assertEqual(len(calls), 4)
+            for change in (dict(cli_profile="alternate"),dict(cli_config_dir=str(self.directory/"other")),
+                           dict(cli_argv=["different"]),dict(expected_app_id="cli_alternate")):
+                app = change.get("expected_app_id",self.settings["expected_app_id"])
+                LarkCLI(dict(self.settings,**change), process).authenticate()
+            self.assertEqual(len(calls), 12)
+
+    def test_failed_auth_is_not_cached_and_ambiguous_post_is_not_retried(self):
+        calls = []
+        def process(argv, *args, **kwargs):
+            stage = "config" if argv[-2:] == ["config", "show"] else argv[argv.index("api")+1]
+            calls.append(stage)
+            if stage=="config":
+                return ProcessResult(stdout=json.dumps(dict(appId="cli_fixture",brand="feishu")))
+            if stage=="GET" and calls.count(stage)>3:
+                return ProcessResult(stdout=json.dumps(dict(ok=True,identity="bot",data={})))
+            return ProcessResult(timed_out=True)
+        with self.assertRaises(APIError):
+            LarkCLI(self.settings,process).request("POST","/im/v1/messages",{})
+        self.assertEqual(calls,["config"]+["GET"]*3)
+        with self.assertRaises(AmbiguousError):
+            LarkCLI(self.settings,process).request("POST","/im/v1/messages",{})
+        self.assertEqual(calls,["config"]+["GET"]*3+["config","GET","POST"])
+
     def test_preflight_timeout_is_failed_before_any_mutation(self):
         def timeout(argv, *args, **kwargs):
             if "/open-apis/bot/v3/info" in argv:
@@ -381,7 +437,7 @@ class LarkCLITests(Base):
         for response in results:
             with self.subTest(response=response):
                 client = LarkCLI(self.settings, process=lambda *a, **kw: response)
-                client.authenticated = True
+                client.authenticate = Mock()
                 with self.assertRaises(AmbiguousError):
                     client.request("POST", "/docx/v1/documents", {"title": "test"})
 
@@ -390,7 +446,7 @@ class LarkCLITests(Base):
             def failure(*a, **kw):
                 raise exc
             client = LarkCLI(self.settings, process=failure)
-            client.authenticated = True
+            client.authenticate = Mock()
             with self.assertRaises(cls) as caught:
                 client.request("POST", "/docx/v1/documents", {})
             self.assertNotIn("private", str(caught.exception))

@@ -51,12 +51,18 @@ def card_projection(card):
     if len(title) > 200 or type(card["elements"]) is not list or not 1 <= len(card["elements"]) <= 50:
         fail()
     rows = []
+    middle_mention = False
     for element in card["elements"]:
         if type(element) is not dict:
             fail()
         tag = element.get("tag")
-        target = mention_id(element) if not rows else None
+        target = mention_id(element)
         if target:
+            if rows:
+                # One additional mention can introduce a following section.
+                if middle_mention or len(rows) == len(card["elements"]) - 1:
+                    fail()
+                middle_mention = True
             rows.append([{"tag": "at", "open_id": target}])
         elif tag == "div" and set(element) == {"tag", "text"}:
             rows.append([{"tag": "text", "text": text(element["text"], markdown=True).strip("\n")}])
@@ -94,7 +100,13 @@ def _matches_mention(actual, mentions, target):
     if (type(run) is not dict or set(run) != {'tag', 'user_id', 'user_name'} or run['tag'] != 'at'
             or type(run['user_name']) is not str or type(run['user_id']) is not str or not run['user_id']):
         return False
-    entries = [m for m in mentions if type(m) is dict and m.get('key') == run['user_id']]
+    return matches_mention_key(run['user_id'], mentions, target)
+
+
+def matches_mention_key(key, mentions, target):
+    if type(mentions) is not list:
+        return False
+    entries = [m for m in mentions if type(m) is dict and m.get('key') == key]
     return len(entries) == 1 and entries[0].get('id_type') == 'open_id' and entries[0].get('id') == target
 
 

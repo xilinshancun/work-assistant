@@ -17,6 +17,15 @@ from work_assistant.process import ProcessResult
 from work_assistant.util import dumps
 
 
+def drain_retries(engine,record):
+    for _ in range(7):
+        due=next((v for k,v in record['data'].items() if k.endswith('_retry_at') and v),None)
+        if not due:return record
+        with patch.object(time,'time',return_value=due):
+            record=engine.advance(record)
+    raise AssertionError('unbounded PATCH retries')
+
+
 class Recovery(unittest.TestCase):
     setUpBase = ext.InboundExtended.setUpBase
     setUp = ext.InboundExtended.setUp
@@ -164,6 +173,62 @@ class Recovery(unittest.TestCase):
         self.assertIn('正在思考 · 1 分',self.replies[-1][2])
         self.assertEqual(r['data']['progress_seq'],1)
 
+    def test_final_and_done_retry_budgets_survive_restart(self):
+        r=self.engine.acknowledge(self.accept(**ext.GROUP))
+        events=[]
+        def send(request,chat,path):
+            kind=request.split(':')[-1]
+            events.append((kind,request,Path(path).read_bytes()))
+            if kind=='final-reply':return self.sender(request,chat,path)
+            return dict(status='failed',verification_status='not_updated')
+        self.engine.sender=send
+        clock=time.time()
+        with patch.object(time,'time',return_value=clock):
+            r=self.engine.final(r,'answer')
+        for kind in ('final','done'):
+            for count,delay in enumerate((2,5,10)):
+                self.assertEqual(r['data']['status'],'finalizing')
+                self.assertEqual(r['data'][kind+'_retry_at'],clock+delay)
+                engine=self.new_engine()
+                engine.sender=send
+                clock+=delay
+                with patch.object(time,'time',return_value=clock-0.1):
+                    before=len(events)
+                    r=engine.advance(self.store.get(r['id']))
+                    self.assertEqual(len(events),before)
+                with patch.object(time,'time',return_value=clock):
+                    r=engine.advance(r)
+                self.assertEqual(r['data'][kind+'_patch_retries'],count+1)
+            self.assertEqual(len(set(e for e in events if e[0]==kind)),1)
+        self.assertEqual(r['data']['status'],'completed')
+        self.assertEqual([e[0] for e in events],['final']*4+['final-reply']+['done']*4)
+        self.assertEqual(events[0][2],events[4][2])
+        self.assertIn('答案见下方回复。',events[-1][2].decode())
+        self.assertIn('已回复',events[-1][2].decode())
+        self.assertIn('ou_owner',events[-1][2].decode())
+
+    def test_done_unknown_after_fallback_is_not_retried(self):
+        r=self.engine.acknowledge(self.accept(**ext.GROUP))
+        self.engine.sender=Mock(side_effect=[dict(status='failed',verification_status='not_updated')]*4+
+                                [dict(status='completed',verification_status='verified'),
+                                 dict(status='outcome_unknown',verification_status='unresolved')])
+        done=drain_retries(self.engine,self.engine.final(r,'answer'))
+        self.assertEqual(done['data']['status'],'completed')
+        self.assertEqual(done['data']['done_receipt']['status'],'outcome_unknown')
+        self.assertNotIn('done_retry_at',done['data'])
+        self.assertEqual(self.engine.sender.call_count,6)
+
+    def test_late_update_intent_prevents_retry_and_fallback(self):
+        r=self.engine.acknowledge(self.accept(**ext.GROUP))
+        self.engine.sender=Mock(return_value=dict(status='failed',verification_status='not_updated'))
+        r=self.engine.final(r,'answer')
+        ident=messages._action_id(r['data']['final_intent']['request_id'])
+        self.store.record('message_update_intent',dict(action_id=ident))
+        with patch.object(time,'time',return_value=r['data']['final_retry_at']):
+            r=self.engine.advance(r)
+        self.assertEqual(r['data']['status'],'final_unknown')
+        self.assertEqual(self.engine.sender.call_count,1)
+
     def test_patch_known_failure_fallback_and_no_repeat(self):
         r = self.engine.advance(self.accept(**ext.GROUP))
         events = []
@@ -173,9 +238,9 @@ class Recovery(unittest.TestCase):
                 return dict(status='failed',verification_status='not_updated')
             return self.sender(request,chat,path)
         self.engine.sender=send
-        done = self.engine.advance(r)
+        done = drain_retries(self.engine,self.engine.advance(r))
         self.new_engine().advance(done)
-        self.assertEqual(events,['final','final-reply'])
+        self.assertEqual(events,['final']*4+['final-reply','done'])
         self.assertEqual(done['data']['status'],'completed')
         self.assertNotIn('update_parent', done['data']['final_delivery'])
         self.assertEqual(done['data']['final-reply_intent']['delivery']['reply_to_message_id'],'om_synthetic')
@@ -185,7 +250,7 @@ class Recovery(unittest.TestCase):
         self.engine.sender=self.engine._send
         with patch.object(messages,'update_card',side_effect=messages.MessageError('preflight')), \
              patch.object(inbound,'send_message',return_value=dict(status='completed',verification_status='verified')) as post:
-            done=self.engine.advance(r)
+            done=drain_retries(self.engine,self.engine.advance(r))
             self.assertEqual(done['data']['status'],'completed')
             self.assertTrue(post.call_args.args[2].endswith(':final-reply'))
             self.paseo.matches=[]
@@ -281,7 +346,7 @@ class Recovery(unittest.TestCase):
             output.write_bytes(ext.PNG)
             return ProcessResult(dumps(dict(saved_path=output.name,size_bytes=len(ext.PNG))))
         cli=LarkCLI(self.conf['publisher'],process)
-        cli.authenticated=True
+        cli.authenticate=Mock()
         self.engine.image_client=cli
         self.engine.settings['image_budget_s']=5
         r=self.accept(message_type='post',content='[Image] [Image]')

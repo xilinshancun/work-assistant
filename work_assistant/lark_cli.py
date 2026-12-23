@@ -5,10 +5,16 @@ import re
 import shutil
 import time
 import urllib.parse
+import weakref
 from pathlib import Path
 from .feishu import Feishu, APIError, AmbiguousError, document_settings
 from .process import execute, ProcessLaunchError
 from .util import dumps
+
+
+# Partition injected transports without retaining their inputs or outputs.
+_AUTH_CACHE = weakref.WeakKeyDictionary()
+_AUTH_TTL = 600
 
 
 def validate(settings, base):
@@ -142,17 +148,43 @@ class LarkCLI(Feishu):
             self._reject(result)
         config = self._json(result.stdout)
         if type(config) is not dict or config.get("appId") != self.app_id() or config.get("brand") != "feishu":
-            raise APIError("lark_cli selected App ID/brand does not match configured Feishu application")
+            raise ValidationError("lark_cli selected App ID/brand does not match configured Feishu application")
         return True
 
-    def authenticate(self):
-        if self.authenticated:
-            return
+    def _preflight_read(self, read, remaining):
+        for delay in (1, 3, None):
+            try:
+                return read()
+            except ValidationError:
+                raise
+            except (AmbiguousError, APIError):
+                if delay is None:
+                    raise
+                if self.read_deadline is not None and time.monotonic() + delay >= self.read_deadline:
+                    raise TimeoutError("image budget exhausted") from None
+                left = remaining() if remaining else None
+                if left is not None and left <= delay:
+                    raise TimeoutError("authentication budget exhausted") from None
+                time.sleep(delay)
+
+    def authenticate(self, *, remaining=None):
+        binary = shutil.which(self.argv[0], path=self.environment.get("PATH"))
+        key = (os.getpid(), self.settings["cli_config_dir"], self.settings.get("cli_profile"),
+               self.app_id(), tuple(self.argv), os.path.realpath(binary) if binary else None)
+        runner = getattr(self.process, "__wrapped__", self.process)
         try:
-            self.check_configuration()
-            self._api("GET", "/bot/v3/info")
-        except AmbiguousError:
-            raise APIError("lark_cli authentication preflight failed before any publication request; check doctor/config and bot permissions") from None
+            cache = _AUTH_CACHE.setdefault(runner, {})
+        except TypeError:  # Some injected callables cannot be weakly referenced.
+            cache = {}
+        self.authenticated = False
+        if cache.get(key, 0) <= time.monotonic():
+            cache.pop(key, None)
+            try:
+                self._preflight_read(self.check_configuration, remaining)
+                self._preflight_read(lambda: self._api("GET", "/bot/v3/info"), remaining)
+            except AmbiguousError:
+                raise APIError("lark_cli authentication preflight failed before any publication request; check doctor/config and bot permissions") from None
+            cache[key] = time.monotonic() + _AUTH_TTL
         self.authenticated = True
 
     def _api(self, method, path, body=None):

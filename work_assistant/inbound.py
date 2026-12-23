@@ -15,12 +15,14 @@ import time
 import unicodedata
 from .config import load, resolve_path
 from .executors import Providers
+from .feishu import APIError
 from .inbound_paseo import Paseo, Worktrees, ProtocolError, QueryError, APP, private_write, read_result
 from .inbound_transport import Consumer, MAX_LINE
 from .lark_cli import LarkCLI
 from .messages import send as send_message, inspect as inspect_message
 from .message_cards import parse_card
 from . import reactions, inbound_guest, inbound_images, inbound_progress, messages
+from . import inbound_escalation as escalation
 from .policy import authorize
 from .process import termination_guard
 from .store import Store
@@ -30,6 +32,7 @@ KIND='inbound_event'
 ACTIVE={'escalating','preparing_workspace','gpt_dispatching','gpt_running','outcome_unknown'}
 RESULT='.wa-inbound-result.json'
 MAX_QUERY_FAILURES=10
+PATCH_BACKOFF=(2,5,10)
 NOTICES={
     'unsupported_message':'暂不支持这种消息，请改发文字或图片。',
     'oversized_text':'内容超过 8000 字，请精简后再发。',
@@ -103,7 +106,7 @@ def settings_hash(settings):
     presentation = {'group_ack_policy', 'group_final_delivery', 'ack_reaction', 'thinking_tick_s',
                     'thinking_tick_timeout_s', 'thinking_max_ticks', 'guest_card_note',
                     'group_mention_back', 'p2p_ack_policy', 'thinking_slow_tick_s', 'thinking_total_ticks',
-                    'timezone'}
+                    'timezone', 'owner_escalation', 'owner_escalation_max_per_hour'}
     return digest({key: value for key, value in settings.items() if key not in presentation})
 
 
@@ -120,6 +123,11 @@ def validate(conf,store,enabled=False):
         raise ValueError('inbound.group_mention_back must be boolean')
     if value.get('p2p_ack_policy','card') not in ('card','text'):
         raise ValueError('inbound.p2p_ack_policy must be card or text')
+    if type(value.get('owner_escalation',True)) is not bool:
+        raise ValueError('inbound.owner_escalation must be boolean')
+    cap=value.get('owner_escalation_max_per_hour',6)
+    if type(cap) is not int or cap<0:
+        raise ValueError('inbound.owner_escalation_max_per_hour must be a nonnegative integer')
     if 'timezone' in value:
         try:
             if type(value['timezone']) is not str:raise ValueError()
@@ -338,6 +346,7 @@ class Engine:
                 artifact=self.store.root/'inbound'/key/'user.txt';private_write(artifact,text.encode())
                 if e['chat_type']=='group':
                     data['group_final_delivery']=self.settings.get('group_final_delivery','patch')
+                    if e['sender_class']=='guest_bot':data['bot_reply']='text'
                 if e['sender_class']!='owner':
                     data['authority']={'action':'read','workspace':self.settings['guest_read_root'],'external_effects':False}
                 data.update(accepted_at=stamp,source_artifact=str(artifact),text_hash=digest(text.encode()),ack_eligible=True)
@@ -374,9 +383,13 @@ class Engine:
         data=record['data']
         if not data.get('ack_eligible') or data.get('ack_intent') or data.get('final_intent') or data.get('final_text_hash'):
             return record  # Never backfill old events or alter frozen deliveries.
+        if data.get('bot_reply')=='text':
+            record=self.freeze_mention(record)
+            data=record['data']
         if not data.get('ack_mode'):
             group=data['event']['chat_type']=='group'
-            mode=(self.settings.get('group_ack_policy','card') if group else
+            mode=('reaction' if data.get('bot_reply')=='text' else
+                  self.settings.get('group_ack_policy','card') if group else
                   'card' if self.settings.get('p2p_ack_policy','card')=='card' else 'private_text')
             record=self.save(record,ack_mode=mode,ack_emoji=self.settings.get('ack_reaction','Get') if mode=='reaction' else None,
                              group_final_delivery=data.get('group_final_delivery') if group else 'patch')
@@ -405,6 +418,20 @@ class Engine:
     def _send(self,request,chat,path):
         _,key,kind=request.split(':')
         data=self.store.get(key)['data'];intent=data[kind+'_intent']
+        if kind=='escalation':
+            decision=data.get('escalation',{})
+            attempt=data.get('escalation_attempt',{})
+            if (not decision.get('forwarded') or not attempt or type(chat) is not str or data.get('sender_class') not in ('guest_user','guest_bot')
+                    or data['event']['chat_type']!='group' or intent['request_id']!=request
+                    or request!='inbound:'+key+':escalation' or intent.get('delivery') or data.get('escalation_receipt')
+                    or intent['receive_id_type']!='open_id' or chat!=decision['owner_open_id']
+                    or chat!=intent['receive_id'] or chat!=self.settings['owner_open_id']
+                    or not escalation.OWNER_ID.fullmatch(chat)
+                    or attempt['text_hash']!=intent['hashes'].get(attempt['variant'])
+                    or Path(path)!=self.store.root/'inbound'/key/'escalation.json'
+                    or Path(path).is_symlink() or digest(Path(path).read_bytes())!=attempt['text_hash']):
+                raise ProtocolError('invalid owner escalation target or artifact')
+            return send_message(self.store,self.conf['publisher'],request,'open_id',chat,None,confirm=True,card_file=path)
         if intent['request_id']!=request or data['event']['chat_id']!=chat:
             raise ProtocolError('reply intent does not match original inbound chat')
         delivery=intent.get('delivery',{})  # Old frozen intents retain ordinary send.
@@ -422,7 +449,10 @@ class Engine:
             if kind.startswith('progress-'):
                 publisher=dict(publisher,cli_timeout=min(publisher.get('cli_timeout',30),
                                                          self.settings.get('thinking_tick_timeout_s',15)))
-            return messages.update_card(self.store,publisher,delivery['update_parent'],request,path,confirm=True)
+            retry={}
+            if data.get(kind+'_patch_retries'):
+                retry['retry_preflight_hash']=intent['text_hash']
+            return messages.update_card(self.store,publisher,delivery['update_parent'],request,path,confirm=True,**retry)
         if Path(path).suffix=='.json':
             return send_message(self.store,self.conf['publisher'],request,'chat_id',chat,None,confirm=True,card_file=path,**kwargs)
         return send_message(self.store,self.conf['publisher'],request,'chat_id',chat,path,confirm=True,**kwargs)
@@ -431,7 +461,8 @@ class Engine:
         event=record['data']['event']
         return {**({'expected_thread_id':event['thread_id']} if event.get('thread_id') else {}),
                 'reply_to_message_id':event['message_id'],
-                'reply_in_thread':kind=='ack' and event['chat_type']=='group',
+                'reply_in_thread':(kind=='ack' and event['chat_type']=='group') or
+                                  (kind=='final' and record['data'].get('bot_reply')=='text' and bool(event.get('thread_id'))),
                 'thread_policy':'group_ack_topic' if kind=='ack' and event['chat_type']=='group' else
                                 'p2p_supported_quote' if kind=='ack' else 'original_user_quote'}
 
@@ -444,11 +475,19 @@ class Engine:
         request='inbound:'+record['id']+':'+kind
         record=self.save(record,**{field:{'request_id':request,'text_hash':digest(raw),'msg_type':msg_type,
                                         'delivery':delivery,'at':now()}})
+        return self._attempt_reply(record,kind,path)
+
+    def _attempt_reply(self,record,kind,path):
+        data=record['data']
+        intent=data[kind+'_intent']
+        request=intent['request_id']
+        delivery=intent['delivery']
         try:receipt=self.sender(request,data['event']['chat_id'],str(path))
         except BaseException as exc:
             receipt={'status':'outcome_unknown','verification_status':'unresolved'}
-            if (kind=='final' and delivery.get('update_parent') and isinstance(exc,messages.MessageError)
-                    and messages._find(self.store,messages._action_id(request)) is None):
+            if (kind in ('final','done') and delivery.get('update_parent')
+                    and isinstance(exc,(messages.MessageError,APIError))
+                    and messages.patch_not_sent(self.store,request,delivery['update_parent'])):
                 receipt={'status':'failed','verification_status':'not_updated'}
             record=self.save(record,**{kind+'_receipt':receipt})
             if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
@@ -462,7 +501,7 @@ class Engine:
         event=data['event']
         target=None
         if (self.settings.get('group_mention_back',True) and event['chat_type']=='group'
-                and event['sender_type']=='user' and data.get('sender_class','owner') in ('owner','guest_user')
+                and data.get('sender_class','owner') in ('owner','guest_user','guest_bot')
                 and not data.get('thinking_intent') and not data.get('progress_render')
                 and re.fullmatch(r'ou_[A-Za-z0-9_-]{1,200}',event['sender_id'])):
             target=event['sender_id']
@@ -488,15 +527,16 @@ class Engine:
         return self.save(record,status='completed' if verified else 'final_unknown')
 
     @staticmethod
-    def card(title,note,text,multi=True,mention=None):
+    def card(title,note,text,multi=True,mention=None,tail=()):
         config={'wide_screen_mode':True}
         if multi:config['update_multi']=True
         elements=[]
         if mention:
-            elements.append({'tag':'div','text':{'tag':'lark_md','content':f'<at id={mention}></at>'}})
+            elements.append(escalation.mention(mention))
         if note and note.strip():
             elements.extend([{'tag':'note','elements':[{'tag':'plain_text','content':note}]}, {'tag':'hr'}])
-        elements.append({'tag':'div','text':{'tag':'plain_text','content':text}})
+        elements.append(escalation.plain(text))
+        elements.extend(tail)
         return dumps({'config':config,'header':{'template':'blue','title':{'tag':'plain_text','content':title}},
                       'elements':elements})
 
@@ -553,7 +593,7 @@ class Engine:
     def tick(self,record):
         data=record['data']
         if not data.get('progress_head') or data.get('progress_blocked') or data.get('final_intent'):return record
-        if data.get('progress_stopped'):return record
+        if data.get('progress_stopped') or data.get('bot_reply')=='text':return record
         seq=data['progress_seq']+1
         kind='progress-'+str(seq)
         if data.get(kind+'_intent'):return self.progress_result(record,kind,seq)
@@ -598,38 +638,74 @@ class Engine:
         record=self.reply(record,kind,card,'interactive',delivery)
         return self.progress_result(record,kind,seq)
 
-    def fit_answer(self,title,note,text,multi,mention):
-        # The shared transport caps the whole UTF-8 JSON artifact at 16 KiB.
+    @staticmethod
+    def fit_body(text,render):
+        """Budget the complete frozen UTF-8 payload, keeping notes and items intact."""
         limit=4500
-        if len(text)<=limit and len(self.card(title,note,text,multi,mention).encode())<=16*1024:
-            return text,note,False
-        note=' · '.join(part for part in (note,'内容较长，已截断') if part)
-        available=16*1024-len(self.card(title,note,'',multi,mention).encode())
-        prefix=text[:limit]
-        if len(dumps(prefix).encode())-2>available:
-            low,high=0,len(prefix)
-            while low<high:
-                mid=(low+high+1)//2
-                if len(dumps(prefix[:mid]).encode())-2<=available:low=mid
-                else:high=mid-1
-            prefix=prefix[:low]
+        if len(text)<=limit and len(render(text,False).encode())<=16*1024:
+            return text,False
+        low,high=0,min(len(text),limit)
+        while low<high:
+            mid=(low+high+1)//2
+            if len(render(text[:mid],True).encode())<=16*1024:low=mid
+            else:high=mid-1
         for separator in ('\n\n','\n'):
-            end=text.rfind(separator,limit//2,len(prefix)+len(separator))
+            end=text.rfind(separator,limit//2,low+len(separator))
             if end>0 and text[:end].strip():
-                return text[:end],note,True
-        return prefix,note,True
+                return text[:end],True
+        return text[:low],True
+
+    @staticmethod
+    def answer_note(note,cut):
+        return ' · '.join(part for part in (note,'内容较长，已截断') if part) if cut else note
+
+    def fit_answer(self,title,note,text,multi,mention,tail=()):
+        def render(body,cut):
+            return self.card(title,self.answer_note(note,cut),body,multi,mention,tail)
+        body,cut=self.fit_body(text,render)
+        return body,self.answer_note(note,cut),cut
+
+    def bot_final(self,record,text,status,note,delivery,plan):
+        mention=record['data']['mention_back']
+        prefix=escalation.text_mention(mention)+' ' if mention else ''
+        tail=''
+        if 'escalation' in plan:
+            tail=escalation.text_tail(plan['escalation'],escalation.owner_label(self.settings))
+        def render(body,cut):
+            extra=self.answer_note(note,cut)
+            return prefix+body+('\n\n'+extra if extra else '')+tail
+        body,cut=self.fit_body(text,render)
+        try:
+            _reply_bytes(render(body,cut),'text')
+        except ValueError:
+            body,cut='回答包含无法展示的内容，已省略。',False
+        # History reads only the answer from the hashed artifact, without
+        # generated mention tokens or a second copy of the decision list.
+        plan['bot_body_range']=[len(prefix),len(prefix)+len(body)]
+        return self._frozen_final(record,render(body,cut),'text',status,delivery,truncated=cut,plan=plan)
 
     def final(self,record,text,status='completed',title=None,note=None):
         record=self.freeze_mention(record)
-        text=strip_signature(text,self.conf.get('publisher',{}).get('card_signature'))
         data=record['data']
         guest=data.get('sender_class','owner')!='owner'
+        bot_text=data.get('bot_reply')=='text'
+        plan={}
+        tail=[]
+        if guest:
+            text,items,malformed=escalation.parse(text)
+            if malformed:plan['escalation_parse']='malformed'
+            if items:
+                plan=self.plan_escalation(record,items)
+                if not bot_text:
+                    tail=escalation.group_tail(plan['escalation'],escalation.owner_label(self.settings))
+        text=strip_signature(text,self.conf.get('publisher',{}).get('card_signature'))
         card_mode=(data['event']['chat_type']=='group' or data.get('ack_mode')=='card'
                    or bool(data.get('thinking_intent')))
         mention=data['mention_back']
         delivery=self._delivery(record,'final')
         if guest:
-            title,note='工作助理',inbound_guest.card_note(self.settings)
+            title,note='工作助理','' if bot_text else inbound_guest.card_note(self.settings)
+            if tail:note=escalation.clean(note)
             text=inbound_guest.answer_text(text)
         elif card_mode and not title:
             title,note='工作助理','需要进一步确认'
@@ -645,6 +721,8 @@ class Engine:
         if data.get('image_errors'):
             note=' · '.join(p for p in (note,'部分图片未能读取') if p)
             if not title:title='工作助理'
+        if bot_text:
+            return self.bot_final(record,text,status,note,delivery,plan)
         if (data.get('group_final_delivery')=='patch' and data.get('progress_head')
                 and not data.get('progress_blocked')):
             delivery['update_parent']=data['progress_head']
@@ -652,20 +730,20 @@ class Engine:
         truncated=False
         if title is not None:
             original_note=note
-            text,note,truncated=self.fit_answer(title,note,text,card_mode,mention)
-            card=self.card(title,note,text,card_mode,mention)
+            text,note,truncated=self.fit_answer(title,note,text,card_mode,mention,tail)
+            card=self.card(title,note,text,card_mode,mention,tail)
             try:_reply_bytes(card,'interactive')
             except ValueError:
                 if guest:
                     truncated=False
-                    text=self.card(title,original_note,'回答包含无法展示的内容，已省略。',card_mode,mention)
+                    text=self.card(title,original_note,'回答包含无法展示的内容，已省略。',card_mode,mention,tail)
                     msg_type='interactive'
                 elif card_mode:raise
                 else:
                     note_line='\n'+note if note and note.strip() else ''
                     text='【'+title+'】'+note_line+'\n\n'+text
             else:text=card;msg_type='interactive'
-        return self._frozen_final(record,text,msg_type,status,delivery,truncated=truncated)
+        return self._frozen_final(record,text,msg_type,status,delivery,truncated=truncated,plan=plan)
 
     def _group_title(self,event):
         chat=event['chat_id']
@@ -706,6 +784,9 @@ class Engine:
         answer=raw.decode()
         if card:
             answer=next(e['text']['content'] for e in parse_card(answer)['elements'] if e['tag']=='div' and e['text']['tag']=='plain_text')
+        elif data.get('bot_body_range'):
+            start,end=data['bot_body_range']
+            answer=answer[start:end]
         title=self._group_title(event)
         preview=re.sub(r'[^\w\u4e00-\u9fff +？?!，。.-]',' ',question)
         preview=' '.join(preview.split())[:28]
@@ -714,6 +795,8 @@ class Engine:
         if event.get('thread_id'):title+=' · 话题 '+event['thread_id'][-8:]
         if data.get('final_truncated'):title+=' · 已截断'
         body=title+'\n\n提问\n'+question+'\n\n工作助理\n'+answer+'\n'
+        if data.get('escalation'):
+            body+=escalation.history(data,escalation.owner_label(self.settings))
         private_write(root/name,body.encode())
         return name
 
@@ -721,7 +804,8 @@ class Engine:
         # The secondary update cannot downgrade or replay the final answer.
         data=record['data']
         kind='unknown' if unknown else 'done'
-        if (data.get('group_final_delivery')!='new_message' or not data.get('progress_head')
+        if ((data.get('group_final_delivery')!='new_message' and not data.get('final_fallback'))
+                or not data.get('progress_head')
                 or data.get('progress_blocked') or data.get(kind+'_receipt')):
             return record
         if data.get(kind+'_intent'):
@@ -735,32 +819,61 @@ class Engine:
         delivery=dict(self._delivery(record,kind),update_parent=data['progress_head'])
         return self.reply(record,kind,card,'interactive',delivery)
 
-    def patch_preflight_failed(self,record,receipt):
-        if receipt.get('send_acknowledged') or receipt.get('pending'):
+    def patch_preflight_failed(self,record,receipt,kind='final'):
+        if receipt.get('send_acknowledged') or receipt.get('pending') is not None:
             return False
         known_failure=(receipt.get('status')=='failed' and receipt.get('verification_status')=='not_updated')
-        if receipt and not known_failure and receipt.get('status')!='outcome_unknown':
+        # An interrupted final can be reconciled against the journal. A secondary
+        # card must have an explicit preflight failure to qualify for retry.
+        if not known_failure and (kind!='final' or (receipt and receipt.get('status')!='outcome_unknown')):
             return False
-        request='inbound:'+record['id']+':final'
-        ident=messages._action_id(request)
-        action=messages._find(self.store,ident)
-        if any(row['data'].get('action_id')==ident for row in self.store.records('message_update_intent')):
+        data=record['data']
+        intent=data.get(kind+'_intent',{})
+        delivery=data.get('final_delivery',{}) if kind=='final' else intent.get('delivery',{})
+        parent=delivery.get('update_parent')
+        request='inbound:'+record['id']+':'+kind
+        if (not parent or parent!=data.get('progress_head') or data.get('progress_blocked')
+                or (intent and (intent['request_id']!=request or intent['delivery']!=delivery))):
             return False
-        if not action:return True
-        data=action['data']
-        if (data.get('operation')!='update_card' or data.get('request_id')!=request
-                or data.get('update_parent')!=record['data']['final_delivery']['update_parent']
-                or data.get('send_acknowledged') is not False or data.get('pending')):
-            return False
-        return data.get('status')=='preparing' or (data.get('status')=='failed'
-                and data.get('verification_status')=='not_updated')
+        return messages.patch_not_sent(self.store,request,parent)
+
+    def retry_patch(self,record,kind):
+        """Spend at most one due attempt per poll. Only exhaustion permits fallback."""
+        counter=kind+'_patch_retries'
+        deadline=kind+'_retry_at'
+        receipt=kind+'_receipt'
+        data=record['data']
+        due=data.get(deadline)
+        if due is not None and time.time()<due:
+            return record,'waiting'
+        if not self.patch_preflight_failed(record,data.get(receipt) or {},kind):
+            return record,'stop'
+        used=data.get(counter,0)
+        if due is not None and used<len(PATCH_BACKOFF):
+            path=self.store.root/'inbound'/record['id']/(kind+'.json')
+            intent=data[kind+'_intent']
+            if (intent['msg_type']!='interactive' or path.is_symlink() or not path.is_file()
+                    or path.stat().st_size>messages.MAX_TEXT_BYTES or digest(path.read_bytes())!=intent['text_hash']
+                    or (kind=='final' and intent['text_hash']!=data['final_text_hash'])):
+                raise ProtocolError('changed PATCH artifact')
+            used+=1
+            # A crash may consume a slot, but cannot reset the retry limit.
+            record=self.save(record,**{counter:used,deadline:None,receipt:{}})
+            record=self._attempt_reply(record,kind,path)
+            if not self.patch_preflight_failed(record,record['data'][receipt],kind):
+                return record,'stop'
+        if used>=len(PATCH_BACKOFF):
+            return record,'exhausted'
+        return self.save(record,**{deadline:time.time()+PATCH_BACKOFF[used]}),'waiting'
 
     def conclude(self,record):
+        state='stop'
+        if record['data'].get('final_delivery',{}).get('update_parent'):
+            record,state=self.retry_patch(record,'final')
+            if state=='waiting':return record
         data=record['data']
         receipt=data.get('final_receipt') or {}
-        # Only a proven preflight failure permits a different POST. Preserve
-        # the original PATCH intent and receipt even across a second crash.
-        if data.get('final_delivery',{}).get('update_parent') and self.patch_preflight_failed(record,receipt):
+        if state=='exhausted':
             record=self.save(record,final_fallback=True,final_patch_receipt=receipt,
                              final_patch_delivery=data['final_delivery'],final_delivery=self._delivery(record,'final'))
         data=record['data']
@@ -772,13 +885,83 @@ class Engine:
                 if digest(raw)!=data.get('final_text_hash'):raise ProtocolError('changed fallback artifact')
                 record=self.reply(record,'final-reply',raw.decode(),'interactive',data['final_delivery'])
             receipt=record['data'].get('final-reply_receipt',{'status':'outcome_unknown','verification_status':'unresolved'})
-            record=self.save(record,final_receipt=receipt)
+            if record['data'].get('final_receipt')!=receipt:
+                record=self.save(record,final_receipt=receipt)
         verified=receipt.get('status')=='completed' and receipt.get('verification_status')=='verified'
         return self._finish_delivery(record,data['completion_status'] if verified else 'final_unknown')
 
+    def plan_escalation(self,record,items):
+        """Reserve the hourly slot and both possible DM bodies with the group final."""
+        at=now()
+        decision=escalation.decide(self.settings,items,self.records,at)
+        plan={'escalation':decision}
+        if not decision['forwarded']:return plan
+        event=record['data']['event']
+        group=escalation.clean(self._group_title(event).partition(' · ')[2])
+        place='群聊话题' if event.get('thread_id') else '群聊'
+        note=f"{group} · {place} · {self.event_time(event):%Y-%m-%d %H:%M}"
+        question=self._text(record)
+        prefix=None
+        if event.get('reply_to') or event.get('root_id'):
+            prefix=escalation.related(event,self.store.records(messages.KIND))
+        hashes={}
+        for variant in ('verified','unknown'):
+            card=escalation.dm_card(event,note,question,items,prefix,variant=='unknown',
+                                    record['data'].get('bot_reply')=='text',record['data']['mention_back'])
+            raw=_reply_bytes(card,'interactive')
+            path=self.store.root/'inbound'/record['id']/('escalation-'+variant+'.json')
+            private_write(path,raw)
+            hashes[variant]=digest(raw)
+        plan['escalation_intent']={'request_id':'inbound:'+record['id']+':escalation','at':at,
+                                   'receive_id_type':'open_id','receive_id':decision['owner_open_id'],
+                                   'msg_type':'interactive','hashes':hashes}
+        return plan
+
+    def forward_escalation(self,record,unknown):
+        data=record['data']
+        if not data.get('escalation',{}).get('forwarded') or data.get('escalation_receipt'):
+            return record
+        unresolved={'status':'outcome_unknown','verification_status':'unresolved'}
+        if data.get('escalation_attempt'):
+            return self.save(record,escalation_receipt=unresolved)
+        intent=data['escalation_intent']
+        variant='unknown' if unknown else 'verified'
+        folder=self.store.root/'inbound'/record['id']
+        source=folder/('escalation-'+variant+'.json')
+        path=folder/'escalation.json'
+        try:
+            if source.is_symlink() or not source.is_file() or source.stat().st_size>16*1024:
+                raise ProtocolError('invalid escalation artifact')
+            raw=source.read_bytes()
+            if digest(raw)!=intent['hashes'][variant]:
+                raise ProtocolError('changed escalation artifact')
+            private_write(path,raw)
+        except (OSError,ValueError):
+            return self.save(record,escalation_receipt={'status':'failed','verification_status':'not_sent',
+                                                        'error':'invalid escalation artifact'})
+        # The reservation precedes the group send. Only this durable attempt
+        # crosses the DM send boundary, and it must never be repeated.
+        record=self.save(record,escalation_attempt={'at':now(),'variant':variant,'text_hash':digest(raw)})
+        try:
+            receipt=self.sender(intent['request_id'],intent['receive_id'],str(path))
+            if type(receipt) is not dict:receipt=unresolved
+        except BaseException as exc:
+            if (isinstance(exc,messages.MessageError)
+                    and messages._find(self.store,messages._action_id(intent['request_id'])) is None):
+                unresolved={'status':'failed','verification_status':'not_sent'}
+            record=self.save(record,escalation_receipt=unresolved)
+            if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
+            return record
+        return self.save(record,escalation_receipt=receipt)
+
     def _finish_delivery(self,record,status):
         unknown=status=='final_unknown'
-        try:record=self.mark_replied(record,unknown)
+        record=self.forward_escalation(record,unknown)
+        try:
+            record=self.mark_replied(record,unknown)
+            if not unknown and record['data'].get('done_intent'):
+                record,state=self.retry_patch(record,'done')
+                if state=='waiting':return record
         except (OSError,ValueError) as exc:
             record=self.save(self.store.get(record['id']),done_error=type(exc).__name__)
         if unknown:return self.save(record,status=status)
@@ -791,14 +974,14 @@ class Engine:
                 record=self.save(record,history_error=type(exc).__name__)
         return self.save(record,status=status)
 
-    def _frozen_final(self,record,text,msg_type,status,delivery=None,*,truncated=False):
+    def _frozen_final(self,record,text,msg_type,status,delivery=None,*,truncated=False,plan=None):
         """Freeze format and exact bytes; recovery never rebuilds a planned payload."""
         raw=_reply_bytes(text,msg_type)
         if delivery is None:delivery={}
         path=self.store.root/'inbound'/record['id']/('final.json' if msg_type=='interactive' else 'final.txt')
         private_write(path,raw)
         record=self.save(record,status='finalizing',completion_status=status,final_msg_type=msg_type,
-                         final_text_hash=digest(raw),final_delivery=delivery,final_truncated=truncated)
+                         final_text_hash=digest(raw),final_delivery=delivery,final_truncated=truncated,**(plan or {}))
         record=self.reply(record,'final',text,msg_type,delivery=delivery)
         return self.conclude(record)
 
@@ -1049,7 +1232,7 @@ class Engine:
         if data.get('agent_id'):result['agent']=self.paseo.inspect(data['agent_id'],data['cwd'])
         if self.sender==self._send:
             for kind in ('ack','notice','thinking','progress-'+str(data.get('progress_seq',0)),
-                         'progress-'+str(data.get('progress_seq',0)+1),'final','done','unknown'):
+                         'progress-'+str(data.get('progress_seq',0)+1),'final','done','unknown','escalation'):
                 receipt=data.get(kind+'_receipt',{})
                 if receipt.get('action_id'):
                     result[kind+'_verification']=inspect_message(self.store,self.conf['publisher'],receipt['action_id'])

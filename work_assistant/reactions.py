@@ -25,7 +25,7 @@ class ReactionError(ValueError):
 class _Attempt:
     """One optional wall-clock budget, with no raw CLI output in diagnostics."""
     def __init__(self, process, budget_s, clock):
-        self.process = process or execute
+        self.__wrapped__ = process or execute
         self.budget_s = budget_s
         self.clock = clock
         self.started = clock()
@@ -54,7 +54,7 @@ class _Attempt:
             if left is not None:
                 kwargs["timeout"] = min(kwargs["timeout"], left)
             try:
-                result = self.process(argv, stdin, **kwargs)
+                result = self.__wrapped__(argv, stdin, **kwargs)
             except BaseException as exc:
                 self.error_type = _error_type(exc)
                 raise
@@ -62,6 +62,9 @@ class _Attempt:
                     and args[:2] == ["api", "GET"] and _read_transport_failure(result)):
                 self.remaining()  # No second subprocess after the deadline.
                 self.read_retry_count += 1
+                if self.phase == "bot_authentication":
+                    # LarkCLI already backs off and bounds this read. Do not stack retries.
+                    return result
                 continue
             break
         for field, category in (("timed_out", "timeout"), ("truncated", "output_limit"),
@@ -235,7 +238,7 @@ def add(store, settings, request_id, chat_id, message_id, emoji="Get", confirm=F
         try:
             client = LarkCLI(settings, process=attempt)
             attempt.argv_length = len(client.argv)
-            client.authenticate()
+            client.authenticate(remaining=attempt.remaining)
             attempt.phase = "source"
             source = messages._reply_source(client, message_id, chat_id, expected_thread_id)
             attempt.phase = "list"
