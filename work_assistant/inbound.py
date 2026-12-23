@@ -18,7 +18,7 @@ from .executors import Providers
 from . import hosts
 from .hosts.base import ProtocolError, QueryError, NotStarted, TaskRef, private_write, read_result, task_dir
 from .inbound_ledger import (Ledger,GROUP_FAILURE,AGENT_STOPPED,RESULT_MISSING,PROCESSING_FAILED,
-                             EMPTY_ANSWER,UNSAFE_ANSWER)
+                             LAUNCH_UNCONFIRMED,EMPTY_ANSWER,UNSAFE_ANSWER)
 from .inbound_transport import Consumer, MAX_LINE
 from .lark_cli import LarkCLI
 from .messages import send as send_message, inspect as inspect_message
@@ -34,6 +34,7 @@ KIND='inbound_event'
 ACTIVE={'escalating','preparing_workspace','gpt_dispatching','gpt_running','outcome_unknown'}
 RESULT='.wa-inbound-result.json'
 MAX_QUERY_FAILURES=10
+LAUNCH_SETTLE_S=600  # A successful label lookup after this treats a missing launch as absent.
 PREFLIGHT_BACKOFF=(2,5,10)
 NOTICES={
     'unsupported_message':'暂不支持这种消息，请改发文字或图片。',
@@ -1161,10 +1162,29 @@ class Engine:
         record=self.save(record,query_failure_count=0,query_last_success_at=now(),query_failure_kind=None)
         return record,value,True
 
+    @staticmethod
+    def launch_settled(record):
+        started=datetime.fromisoformat(record['data']['launch_intent']['at']).timestamp()
+        return time.time()>=started+LAUNCH_SETTLE_S
+
+    def release_slot(self,record):
+        """After a diagnostic reply, reconcile by lookup only. Never send again."""
+        data=record['data']
+        if (data['status']!='outcome_unknown' or not data.get('gpt_unresolved') or not data.get('launch_intent')
+                or data.get('agent_id')):return record
+        try:matches=self.host.lookup(record['id'],data['cwd'])
+        except QueryError:return record
+        if len(matches)==1:return self.save(record,status='needs_user',agent_id=matches[0],launch_reconciled=True)
+        if matches or not self.launch_settled(record):return record
+        return self.save(record,status='needs_user',gpt_unresolved=False,error='launch_label_absent')
+
     def recover_launch(self,record):
         record,matches,ok=self.readonly_query(record,'lookup',lambda:self.host.lookup(record['id'],record['data']['cwd']))
         if not ok:return record
         if len(matches)==1:return self.save(record,status='gpt_running',agent_id=matches[0],launch_reconciled=True)
+        if not matches and self.launch_settled(record):
+            record=self.save(record,gpt_unresolved=False,error='launch_label_absent')
+            return self.final(record,LAUNCH_UNCONFIRMED,'needs_user')
         return self.save(record,status='outcome_unknown' if not matches else 'needs_user',error='launch_label_absent' if not matches else 'multiple_label_matches')
 
     def poll(self,record):
@@ -1174,6 +1194,7 @@ class Engine:
         record=self.save(record,agent_observation=view)
         if view['state']=='running':return record
         if view['state']=='needs_user':
+            if view.get('stopped'):record=self.save(record,gpt_unresolved=False)
             return self.final(record,GROUP_FAILURE if data['event']['chat_type']=='group' else AGENT_STOPPED.format(data['agent_id']),'needs_user')
         record=self.save(record,gpt_unresolved=False)
         try:
@@ -1259,7 +1280,7 @@ class Engine:
     def advance(self,record):
         data=record['data']
         if not self.authorized(data):raise ProtocolError('inbound config changed; inspect original authorization')
-        if data.get('diagnostic_final') and data['status']!='finalizing':return record
+        if data.get('diagnostic_final') and data['status']!='finalizing':return self.release_slot(record)
         status=data['status']
         if status=='received':
             record=self.acknowledge(record)
@@ -1380,7 +1401,8 @@ class Engine:
         record=self.store.get(key);data=record['data']
         if data.get('app_id')!=self.settings['expected_app_id'] or not self.authorized(data):
             raise ProtocolError('resolution requires the original application and inbound settings')
-        if record['kind']!=KIND or not data.get('launch_intent') or data.get('agent_id') or data['status'] not in {'gpt_dispatching','outcome_unknown'}:
+        if record['kind']!=KIND or not data.get('launch_intent') or data.get('agent_id') or (
+                data['status'] not in {'gpt_dispatching','outcome_unknown'} and not (data['status']=='needs_user' and data.get('gpt_unresolved'))):
             raise ValueError('only an unresolved no-ID launch can be confirmed absent')
         if self.host.lookup(key,data['cwd']):raise ValueError('label lookup found an agent; cannot confirm absent')
         record=self.save(record,status='resolved_absent',gpt_unresolved=False,resolution={'reason':reason,'at':now(),'operator_confirmed':True})
@@ -1399,8 +1421,12 @@ class Engine:
                 not self.authorized(data) or not data.get('agent_id') or
                 not data.get('gpt_unresolved') or data['status'] not in {'needs_user','final_unknown'}):
             raise ValueError('finished resolution requires the original stopped, unresolved agent')
-        view=self.host.inspect(TaskRef.from_record(data))
-        if view['state']!='terminal':raise ValueError('original agent is not confirmed idle; slot remains occupied')
+        try:view=self.host.inspect(TaskRef.from_record(data))
+        except QueryError:
+            # A successful label listing covers archived agents, so absence means deleted.
+            if self.host.lookup(key,data['cwd']):raise
+            view={'state':'terminal'}
+        if view['state']!='terminal' and not view.get('stopped'):raise ValueError('original agent is not confirmed idle; slot remains occupied')
         record=self.save(record,gpt_unresolved=False,resolution={'reason':reason,'at':now(),'agent_terminal_checked':True})
         self.store.record('inbound_resolution',{'key':key,'outcome':'original_agent_finished_no_resend','reason':reason})
         return record

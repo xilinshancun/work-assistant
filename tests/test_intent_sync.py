@@ -196,8 +196,12 @@ class DispatchSync(unittest.TestCase):
 
     def test_failed_sync_never_launches_or_holds_the_slot(self):
         self.probe = SyncProbe(self,self.store)
+        # The day workspace already exists, so only the launch intent is left to sync.
+        r = self.accept()
+        self.engine.day_ref(r)
+        self.ds.value = base.decision(decision='escalate',answer=None)
         self.probe.fail = True
-        done = self.deep()
+        done = self.engine.advance(r)
         self.assertFalse([call for call in self.paseo.calls if call[0] == 'run'])
         self.assertEqual(done['data']['error'],'task_not_started')
         self.assertFalse(done['data']['gpt_unresolved'])

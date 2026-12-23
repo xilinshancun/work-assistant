@@ -447,9 +447,28 @@ All send verification and unknown-outcome rules are inherited. An unknown ack is
 never reposted, but does not itself prevent deep processing. At most one unresolved
 deep task is admitted; other requests receive a busy final and remain needs_user.
 
-The listener looks up the day's workspace by path and name, records intent
-before creation and stores the workspace ID. After an ambiguous creation it
-can only look up the same workspace. Multiple matches require inspection.
+Before each deep task the listener lists active workspaces and looks for the
+day's recorded workspace ID, so renaming the workspace has no effect. If a
+successful listing no longer contains that ID, the workspace was archived or
+removed. The listener then uses the sole remaining workspace for that folder,
+or creates one. A failed listing never counts as absence. After an ambiguous
+or interrupted creation, the listener waits 120 seconds and lists again before
+it may create a workspace. If several workspaces share the day folder and none
+is the recorded one, archive all but one and ask again.
+
+If a launch has an unknown outcome, the listener only looks up its label.
+When a successful lookup still finds nothing ten minutes after the launch, the
+task slot is released. The asker gets “没有查到这次深度任务” and can ask again.
+Archiving the workspace while a task runs also releases the slot.
+Three cases still hold the slot until a person acts. Stop the listener before
+running `inspect` or `resolve`, because all three use the same lock. Start it
+again afterwards.
+
+| `inbound inspect KEY` shows | What to do |
+| --- | --- |
+| The agent is waiting for a permission or has another unfinished turn | Archive the agent in Paseo, then run `inbound resolve KEY --finished --reason "..." --confirm` |
+| An error, and the agent was deleted from Paseo | Run the same `--finished` command. It checks that the label is gone |
+| Several agents in `label_matches` | Delete them in Paseo, then run `inbound resolve KEY --absent --reason "..." --confirm` |
 Owner DMs and group tasks share this workspace as their working directory.
 The listener saves the request privately, checks for an existing agent by
 `wa_event=KEY` and records launch intent before `run --workspace`. Only a
@@ -537,12 +556,13 @@ operator assertion and closes that event; it does not retry/create or accept
 the same message again. Any genuinely new action needs new explicit user input.
 Message unknowns are inspected/resolved via the existing `work_assistant.messages`
 commands using the recorded action ID; never replace a request ID to resend.
-An agent stopped for permissions/errors retains the sole deep-task slot. After
+An agent waiting for a permission retains the sole deep-task slot. An agent that
+stopped with an error or was archived releases it. After
 the operator has dealt with that original agent through Paseo and it is normally
-idle, `inbound resolve KEY --finished --reason 'Operator checked original task'
+idle or stopped, `inbound resolve KEY --finished --reason 'Operator checked original task'
 --confirm` verifies that terminal state and releases only the local slot. It does
 not read/send its result, recreate it, resume it, or replace an earlier diagnostic
-final. A non-idle original agent cannot be cleared this way.
+final. An agent that is still running cannot be cleared this way.
 
 All automated tests use synthetic events, fake model/CLI/transport fixtures and
 temporary local Git repositories/processes. Installed CLI help/source determines

@@ -71,6 +71,10 @@ class Unknown(ProtocolError):
     """A mutation may have happened. Only read-only reconciliation is safe."""
 
 
+class Ambiguous(ProtocolError):
+    """Several candidates match. Only a person can choose one."""
+
+
 @dataclass(frozen=True)
 class DayRef:
     id: str

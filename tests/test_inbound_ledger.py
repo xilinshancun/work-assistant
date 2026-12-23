@@ -4,13 +4,15 @@ import io
 import json
 from pathlib import Path
 import stat
+import time
 import unittest
 from unittest.mock import patch
 
 import test_inbound as base
 import test_inbound_extended as ext
 from work_assistant import inbound, inbound_guest, inbound_ledger
-from work_assistant.hosts.base import TaskRef, Unknown, ProtocolError, NotStarted
+from work_assistant.hosts.base import TaskRef, Unknown, ProtocolError, NotStarted, QueryError
+from work_assistant.hosts import paseo as host_module
 from work_assistant.hosts.paseo import Paseo, PaseoHost, Worktrees
 from work_assistant.process import ProcessResult
 from work_assistant.util import digest, dumps
@@ -266,6 +268,69 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.engine.advance(r)['data']['status'],'completed')
         self.assertEqual(self.worktrees.calls[-1][1], str(folder))
 
+    def test_absent_launch_releases_the_slot_with_instructions(self):
+        self.paseo.crash = ProtocolError('synthetic archived workspace')
+        r = self.deep(message_id='om_absent', **ext.GROUP)
+        self.assertEqual(r['data']['status'], 'outcome_unknown')
+        self.paseo.matches, self.paseo.crash = [], None
+        started = inbound.datetime.fromisoformat(r['data']['launch_intent']['at']).timestamp()
+        with patch.object(inbound.time, 'time', return_value=started+inbound.LAUNCH_SETTLE_S-1):
+            self.assertEqual(self.engine.advance(r)['data']['status'], 'outcome_unknown')
+        with patch.object(inbound.time, 'time', return_value=started+inbound.LAUNCH_SETTLE_S+1):
+            done = self.engine.advance(self.store.get(r['id']))
+        self.assertEqual((done['data']['status'],done['data']['gpt_unresolved']), ('needs_user',False))
+        self.assertIn('请重新提问', self.replies[-1][2])
+        self.assertEqual(sum(c[0] == 'run' for c in self.paseo.calls), 1)
+        self.assertEqual(self.row(done)[0]['status'], '未答出')
+        self.assertEqual(self.deep(message_id='om_after', **ext.GROUP)['data']['status'], 'gpt_running')
+
+    def test_failed_lookups_after_an_unknown_launch_still_release_the_slot(self):
+        self.paseo.crash = ProtocolError('synthetic lost acknowledgement')
+        r = self.deep(message_id='om_lost', **ext.GROUP)
+        self.paseo.matches, self.paseo.crash = [], None
+        with patch.object(self.paseo, 'lookup', side_effect=QueryError('synthetic')):
+            for _ in range(inbound.MAX_QUERY_FAILURES+2):
+                r = self.engine.advance(r)
+        self.assertTrue(r['data']['diagnostic_final'])
+        replies = len(self.replies)
+        started = inbound.datetime.fromisoformat(r['data']['launch_intent']['at']).timestamp()
+        with patch.object(inbound.time, 'time', return_value=started+inbound.LAUNCH_SETTLE_S+1):
+            r = self.engine.advance(r)
+        self.assertFalse(r['data']['gpt_unresolved'])
+        self.assertEqual(r['data']['status'], 'needs_user')
+        self.assertEqual(len(self.replies), replies)
+
+    def test_archived_running_task_releases_the_slot(self):
+        r = self.deep(message_id='om_archived', **ext.GROUP)
+        with patch.object(self.paseo, 'inspect', return_value=dict(state='needs_user',stopped=True)):
+            done = self.engine.advance(r)
+        self.assertEqual((done['data']['status'],done['data']['gpt_unresolved']), ('needs_user',False))
+        self.paseo.matches = []
+        self.assertEqual(self.deep(message_id='om_after', **ext.GROUP)['data']['status'], 'gpt_running')
+        # A task that waits for a permission is still running.
+        with patch.object(self.paseo, 'inspect', return_value=dict(state='needs_user')):
+            waiting = self.engine.advance(self.engine.records()[0])
+        self.assertTrue(waiting['data']['gpt_unresolved'])
+
+    def test_operator_can_release_deleted_or_duplicate_agents(self):
+        r = self.deep(message_id='om_deleted', **ext.GROUP)
+        with patch.object(self.paseo, 'inspect', side_effect=QueryError('synthetic missing agent')):
+            for _ in range(inbound.MAX_QUERY_FAILURES):
+                r = self.engine.advance(r)
+            self.assertTrue(r['data']['gpt_unresolved'])
+            with self.assertRaises(QueryError):
+                self.engine.resolve_finished(r['id'], 'still listed')
+            self.paseo.matches = []
+            self.assertFalse(self.engine.resolve_finished(r['id'], 'deleted')['data']['gpt_unresolved'])
+        self.paseo.crash = ProtocolError('synthetic lost acknowledgement')
+        r = self.deep(message_id='om_duplicate', **ext.GROUP)
+        self.paseo.matches = ['agent_a','agent_b']
+        r = self.engine.advance(r)
+        with self.assertRaises(ValueError):
+            self.engine.resolve(r['id'], True, 'still listed')
+        self.paseo.matches = []
+        self.assertFalse(self.engine.resolve(r['id'], True, 'deleted')['data']['gpt_unresolved'])
+
 
 class AdapterTests(unittest.TestCase):
     def setUp(self):
@@ -278,6 +343,7 @@ class AdapterTests(unittest.TestCase):
         self.workspace = dict(cwd=str(self.folder), workspaceId='wks_fixture', name=self.day+' · 群聊记录')
         self.cli = Paseo(self.options, self.command)
         self.host = PaseoHost(self.options, self.store, self.cli)
+        self.clock = time.time()
 
     new_engine = base.InboundTests.new_engine
 
@@ -300,12 +366,99 @@ class AdapterTests(unittest.TestCase):
             return ProcessResult()
         raise AssertionError(args)
 
+    def ensure(self, clock=None):
+        # A new adapter each time models a listener restart.
+        self.host = PaseoHost(self.options, self.store, self.cli)
+        with patch.object(host_module.time, 'time', return_value=clock or self.clock):
+            return self.host.ensure_day(self.day, self.folder)
+
+    def creations(self):
+        return sum(c[:2] == ['workspace','create'] for c in self.calls)
+
+    def created(self, wid='wks_fixture'):
+        """Make the synthetic daemon create the workspace and acknowledge it."""
+        row = dict(self.workspace, workspaceId=wid)
+        original = self.cli.process
+        def process(argv, stdin, **kw):
+            if argv[1:3] == ['workspace','create']:
+                self.calls.append(argv[1:])
+                self.rows.append(row)
+                return ProcessResult(dumps(row))
+            return original(argv, stdin, **kw)
+        return patch.object(self.cli, 'process', process)
+
+    def test_renamed_day_workspace_is_found_by_recorded_id(self):
+        with self.created():
+            self.assertEqual(self.ensure().id, 'wks_fixture')
+        self.rows[0]['name'] = '改过的名字'
+        self.rows.append(dict(self.workspace, workspaceId='wks_other'))
+        for restart in (False, True):
+            self.assertEqual((self.ensure() if restart else self.host.ensure_day(self.day, self.folder)).id, 'wks_fixture')
+        self.assertEqual(self.creations(), 1)
+
+    def test_archived_day_workspace_is_replaced_once_even_without_restart(self):
+        with self.created():
+            self.ensure()
+        self.rows.clear()
+        with self.created('wks_second'):
+            with patch.object(host_module.time, 'time', return_value=self.clock):
+                self.assertEqual(self.host.ensure_day(self.day, self.folder).id, 'wks_second')
+            self.assertEqual(self.ensure().id, 'wks_second')
+        self.assertEqual(self.creations(), 2)
+        self.assertEqual(self.store.records('inbound_day')[0]['data']['replaced'], ['wks_fixture'])
+
+    def test_failed_listing_never_proves_absence(self):
+        with self.created():
+            self.ensure()
+        for reply, error in ((ProcessResult(timed_out=True), QueryError), (ProcessResult('{}'), ProtocolError),
+                             (ProcessResult('[{"cwd":1}]'), ProtocolError)):
+            with patch.object(self.cli, 'process', return_value=reply), self.assertRaises(error):
+                self.ensure(self.clock+10**6)
+        self.assertEqual(self.creations(), 1)
+
+    def test_kill_around_creation_recovers_from_a_settled_listing(self):
+        for exists in (False, True):
+            with self.subTest(exists=exists):
+                self.rows.clear()
+                self.calls.clear()
+                self.store.db.execute("DELETE FROM records WHERE kind='inbound_day'")
+                with patch.object(self.cli, 'create_workspace', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    self.ensure()
+                if exists:
+                    self.rows.append(dict(self.workspace))
+                    self.assertEqual(self.ensure().id, 'wks_fixture')
+                    self.assertEqual(self.creations(), 0)
+                    continue
+                # The interrupted request may still reach the daemon.
+                with self.assertRaises(Unknown):
+                    self.ensure(self.clock+host_module.CREATE_SETTLE_S-1)
+                self.assertEqual(self.creations(), 0)
+                with self.created():
+                    self.assertEqual(self.ensure(self.clock+host_module.CREATE_SETTLE_S+1).id, 'wks_fixture')
+                self.assertEqual(self.creations(), 1)
+
+    def test_late_creation_is_adopted_even_after_a_rename(self):
+        with self.assertRaises(Unknown):
+            self.ensure()
+        self.rows.append(dict(self.workspace, name='改过的名字'))
+        self.assertEqual(self.ensure(self.clock+10**6).id, 'wks_fixture')
+        self.assertEqual(self.creations(), 1)
+
+    def test_stopped_agents_are_distinguished_from_waiting_ones(self):
+        base_row = dict(Id='agent_fixture', Cwd=str(self.folder), PendingPermissions=[])
+        for changes, stopped in ((dict(Status='idle',Archived=True),True), (dict(Status='closed'),True), (dict(Status='error'),True),
+                                 (dict(Status='idle',PendingPermissions=[{}]),False), (dict(Status='running',Archived=True),False)):
+            with self.subTest(changes=changes), patch.object(self.cli,'process',return_value=ProcessResult(dumps(dict(base_row,**changes)))):
+                view = self.host.inspect(TaskRef('agent_fixture',str(self.folder)))
+                self.assertEqual(view['state'], 'needs_user')
+                self.assertEqual(view.get('stopped',False), stopped)
+
     def test_unknown_creation_lookup_only_across_restart_then_launch_and_stop(self):
         for _ in range(2):
             with self.assertRaises(Unknown):
                 self.host.ensure_day(self.day, self.folder)
             self.host = PaseoHost(self.options, self.store, self.cli)
-        self.rows = [dict(self.workspace,name='other'),dict(self.workspace,cwd=str(self.root))]
+        self.rows = [dict(self.workspace,cwd=str(self.root))]
         with self.assertRaises(Unknown):
             self.host.ensure_day(self.day,self.folder)
         self.rows.append(self.workspace)

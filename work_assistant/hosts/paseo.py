@@ -2,12 +2,16 @@
 import os
 from pathlib import Path
 import re
+import time
 from ..process import execute, ProcessLaunchError
 from ..util import strict_json, digest, now
 from ..config import resolve_path
 
-from .base import DayRef, TaskRef, ProtocolError, QueryError, NotStarted, Unknown, task_dir
+from .base import DayRef, TaskRef, ProtocolError, QueryError, NotStarted, Unknown, Ambiguous, task_dir
 APP = '/Applications/Paseo.app/Contents/Resources/bin/paseo'
+# A killed or timed-out CLI may leave a request that the daemon finishes later.
+# Longer than the default CLI timeout, so a listing after it settles the outcome.
+CREATE_SETTLE_S = 120
 
 
 def prepare_paseo(value, base):
@@ -132,7 +136,12 @@ class Paseo:
     def inspect(self,bid,cwd):
         value=self.snapshot(bid,cwd)
         state=self.snapshot_state(value)
-        if state!='idle':return {'state':state,'reason':'agent_error_archived_or_permission'} if state=='needs_user' else {'state':'running'}
+        if state=='needs_user':
+            view={'state':state,'reason':'agent_error_archived_or_permission'}
+            # A permission request keeps the turn open. These states have ended it.
+            if value['Status'] in {'error','stopped','closed'} or (value.get('Archived') and value['Status']=='idle'):view['stopped']=True
+            return view
+        if state!='idle':return {'state':'running'}
         # Idle needs an independent wait and fresh snapshot; running never waits.
         terminal=self.call(['wait',agent_id(bid),'--timeout','1s','--json'],cwd)
         if type(terminal) is not dict or terminal.get('agentId')!=bid or terminal.get('status') not in {'idle','timeout','permission','error'}:
@@ -223,53 +232,66 @@ class PaseoHost:
         self.cli = cli or Paseo(settings)
         self.store = store
         self.settings = settings
-        self.days = {}
 
     def validate(self):
         if not self.settings.get('paseo_argv'):
             raise NotStarted('missing Paseo executable')
 
-    def _find(self, folder, title):
+    def _list(self, folder):
+        """Return active workspaces in this folder as {id: name}. Archived ones are not listed."""
         rows = self.cli.call(['workspace', 'ls', '--background', '--json'], str(folder))
         if not isinstance(rows, list):
             raise ProtocolError('invalid workspace listing')
-        matches = []
+        found = {}
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get('cwd'), str):
                 raise ProtocolError('invalid workspace row')
-            if Path(row['cwd']).expanduser().resolve() != folder or row.get('name') != title:
+            if Path(row['cwd']).expanduser().resolve() != folder:
                 continue
             wid = row.get('workspaceId')
             if not isinstance(wid, str) or not re.fullmatch(r'wks_[A-Za-z0-9_-]+', wid):
                 raise ProtocolError('invalid workspace id')
-            matches.append(wid)
+            if wid in found:
+                raise ProtocolError('duplicate workspace id')
+            found[wid] = row.get('name')
+        return found
+
+    @staticmethod
+    def _choose(found, title):
+        """Without a recorded ID, prefer the original title, then any sole workspace here."""
+        matches = [wid for wid, name in found.items() if name == title] or list(found)
         if len(matches) > 1:
-            raise ProtocolError('ambiguous day workspace')
+            raise Ambiguous('several day workspaces')
         return matches[0] if matches else None
 
     def ensure_day(self, day, folder):
+        """List workspaces on every call, so an archived one is never used."""
         folder = Path(folder)
         if (not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day) or folder.name != day
                 or folder.resolve() != folder or not folder.is_dir() or folder.stat().st_mode & 0o077):
             raise NotStarted('invalid day directory')
-        if folder in self.days:
-            return self.days[folder]
         title = day + ' · 群聊记录'
         key = 'inbound_day_' + digest(str(folder))
         with self.store.inspection_lock([key]):
             exists = self.store.db.execute('SELECT 1 FROM records WHERE id=?', (key,)).fetchone()
             prior = self.store.get(key)['data'] if exists else {}
-            wid = self._find(folder, title)
-            if prior.get('workspace_id') and prior['workspace_id'] != wid:
-                raise Unknown('recorded workspace missing or changed')
-            if not wid and prior and prior['status'] != 'not_started':
-                raise Unknown('workspace creation unresolved; inspect only')
-            intent = dict(day=day, folder=str(folder), title=title, at=now(), status='creating')
-            if not exists:
-                self.store.record('inbound_day', intent, ident=key)
+            found = self._list(folder)
+            recorded = prior.get('workspace_id')
+            if recorded in found:
+                return DayRef(recorded, folder)
+            wid = self._choose(found, title)
+            replaced = prior.get('replaced', []) + ([recorded] if recorded else [])
+            intent = dict(day=day, folder=str(folder), title=title, at=now(), started=time.time(),
+                          status='creating', replaced=replaced)
             if not wid:
+                if (prior.get('status') in ('creating', 'unknown')
+                        and time.time() < prior.get('started', 0) + CREATE_SETTLE_S):
+                    raise Unknown('earlier workspace creation may still finish')
                 if exists:
                     self.store.update_record(key, intent)
+                else:
+                    self.store.record('inbound_day', intent, ident=key)
+                    exists = True
                 try:
                     self.store.sync_intent()
                 except (OSError, ValueError):
@@ -281,16 +303,21 @@ class PaseoHost:
                     self.store.update_record(key, dict(intent, status='not_started'))
                     raise
                 except Exception as exc:
-                    self.store.update_record(key, dict(intent, status='unknown'))
+                    self.store.update_record(key, dict(intent, status='unknown', started=time.time()))
                     try:
-                        wid = self._find(folder, title)
+                        wid = self._choose(self._list(folder), title)
+                    except Ambiguous:
+                        raise
                     except Exception as lookup:
                         raise Unknown('workspace lookup failed after create') from lookup
                     if not wid:
                         raise Unknown('workspace creation unresolved') from exc
-            self.store.update_record(key, dict(prior or intent, workspace_id=wid, status='ready'))
-        self.days[folder] = DayRef(wid, folder)
-        return self.days[folder]
+            ready = dict(intent, workspace_id=wid, status='ready')
+            if exists:
+                self.store.update_record(key, ready)
+            else:
+                self.store.record('inbound_day', ready, ident=key)
+        return DayRef(wid, folder)
 
     def start_task(self, day_ref, title, prompt_file, labels):
         key = labels.get('wa_event')
