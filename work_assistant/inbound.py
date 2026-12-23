@@ -25,6 +25,7 @@ from .messages import send as send_message, inspect as inspect_message
 from .message_cards import parse_card
 from . import reactions, inbound_guest, inbound_images, inbound_progress, messages
 from . import inbound_escalation as escalation
+from . import inbound_day
 from .policy import authorize
 from .process import termination_guard
 from .store import Busy, Store
@@ -40,6 +41,9 @@ LAUNCH_SETTLE_S=600  # A successful label lookup after this treats a missing lau
 PREFLIGHT_BACKOFF=(2,5,10)
 # Nothing is launched yet. The total exceeds the host's 120-second creation settle time.
 DISPATCH_BACKOFF=(2,10,30,120)
+# The background attempt holds the day lock for at most two listings and one creation.
+BUSY_RETRY_S=2
+MAX_BUSY_RETRIES=60
 NOTICES={
     'unsupported_message':'暂不支持这种消息，请改发文字或图片。',
     'oversized_text':'内容超过 8000 字，请精简后再发。',
@@ -1110,6 +1114,9 @@ class Engine:
         except (QueryError,NotStarted,Unknown,Busy) as exc:
             used=record['data'].get('dispatch_retries',0)
             record=self.save(record,dispatch_error=type(exc).__name__)
+            busy=record['data'].get('dispatch_busy',0)
+            if isinstance(exc,Busy) and busy<MAX_BUSY_RETRIES:
+                return self.save(record,dispatch_busy=busy+1,dispatch_retry_at=time.time()+BUSY_RETRY_S),None,None
             if used<len(DISPATCH_BACKOFF):
                 return self.save(record,dispatch_retries=used+1,dispatch_retry_at=time.time()+DISPATCH_BACKOFF[used]),None,None
         except ProtocolError as exc:
@@ -1479,10 +1486,12 @@ def run(conf,store,consumer_factory=Consumer,engine_factory=Engine,client=None):
             try:db.record('inbound_consumer',{'app_id':settings['expected_app_id'],'diagnostic':kind,'at':now()})
             finally:db.close()
         consumer=consumer_factory(client);engine=engine_factory(store,conf,bot_id=bot)
+        worker=None if settings['host']=='none' else inbound_day.DayWorker(engine,engine_factory)
         try:
             consumer.start(incoming,diagnostic)
             if not consumer.wait_ready():raise ProtocolError('consumer did not report ready; no model work started')
             print(dumps({'status':'ready','delivery':'at-most-once; delivery gaps are journaled'}),flush=True)
+            if worker:worker.start()
             next_poll=0
             while consumer.alive():
                 polled=False
@@ -1510,7 +1519,10 @@ def run(conf,store,consumer_factory=Consumer,engine_factory=Engine,client=None):
                 time.sleep(.2)
             diagnostic('consumer_exit_no_restart')
             return {'status':'consumer_exited','ready':True,'automatic_restart':False,'returncode':consumer.proc.returncode,'reader_failure':consumer.failure}
-        finally:consumer.close()
+        finally:
+            try:consumer.close()
+            finally:
+                if worker:worker.close()
 
 
 def in_flight(data):

@@ -10,8 +10,9 @@ from ..config import resolve_path
 from .base import DayRef, TaskRef, ProtocolError, QueryError, NotStarted, Unknown, Ambiguous, task_dir
 APP = '/Applications/Paseo.app/Contents/Resources/bin/paseo'
 # A killed or timed-out CLI may leave a request that the daemon finishes later.
-# Longer than the default CLI timeout, so a listing after it settles the outcome.
+# Longer than the creation timeout, so a listing after it settles the outcome.
 CREATE_SETTLE_S = 120
+CREATE_TIMEOUT_S = 20
 # Queries before a launch run in the message loop, so a stuck daemon must fail fast.
 QUERY_TIMEOUT_S = 10
 
@@ -48,7 +49,7 @@ def agent_id(value):
 
 class Paseo:
     def __init__(self, settings, process=execute):
-        self.settings = settings; self.process = process; self.argv = settings['paseo_argv']
+        self.settings = settings; self.process = process; self.argv = settings['paseo_argv']; self.cancel = None
 
     def _output(self,args,cwd,mutating=False,timeout=None):
         # Remove caller-agent scope so this durable top-level integration does
@@ -56,9 +57,10 @@ class Paseo:
         from ..process import subprocess_environment
         env,_=subprocess_environment()
         env={k:v for k,v in env.items() if not k.startswith('PASEO_')}
+        options={} if self.cancel is None else {'cancel':self.cancel}
         try:
             result=self.process(self.argv+args,'',cwd=cwd,env=env,inherit_env=False,
-                                timeout=self.settings['cli_timeout'] if timeout is None else timeout,max_bytes=256*1024)
+                                timeout=self.settings['cli_timeout'] if timeout is None else timeout,max_bytes=256*1024,**options)
         except ProcessLaunchError:
             if mutating:
                 raise NotStarted('Paseo process did not start') from None
@@ -102,7 +104,7 @@ class Paseo:
     def create_workspace(self,cwd,title):
         project=['--project',self.settings['paseo_project_id']] if self.settings.get('paseo_project_id') else []
         row=self.call(['workspace','create','--isolation','local',*project,
-                       '--path',str(cwd),'--title',title,'--json'],cwd,mutating=True)
+                       '--path',str(cwd),'--title',title,'--json'],cwd,mutating=True,timeout=CREATE_TIMEOUT_S)
         if (type(row) is not dict or type(row.get('workspaceId')) is not str or
                 not re.fullmatch(r'wks_[A-Za-z0-9_-]+',row['workspaceId']) or
                 type(row.get('cwd')) is not str or Path(row['cwd']).expanduser().resolve()!=Path(cwd).resolve() or
@@ -267,6 +269,19 @@ class PaseoHost:
             raise Ambiguous('several day workspaces')
         return matches[0] if matches else None
 
+    def cancel_with(self, event):
+        """Let another thread kill this host's running command by setting the event."""
+        self.cli.cancel = event
+
+    @staticmethod
+    def _day_key(folder):
+        return 'inbound_day_' + digest(str(folder))
+
+    def day_recorded(self, folder):
+        """Read the journal only. An archived workspace still counts as recorded."""
+        row = self.store.db.execute('SELECT id FROM records WHERE id=?', (self._day_key(folder),)).fetchone()
+        return bool(row) and self.store.get(row['id'])['data']['status'] == 'ready'
+
     def ensure_day(self, day, folder):
         """List workspaces on every call, so an archived one is never used."""
         folder = Path(folder)
@@ -274,7 +289,7 @@ class PaseoHost:
                 or folder.resolve() != folder or not folder.is_dir() or folder.stat().st_mode & 0o077):
             raise NotStarted('invalid day directory')
         title = day + ' · 群聊记录'
-        key = 'inbound_day_' + digest(str(folder))
+        key = self._day_key(folder)
         with self.store.inspection_lock([key]):
             exists = self.store.db.execute('SELECT 1 FROM records WHERE id=?', (key,)).fetchone()
             prior = self.store.get(key)['data'] if exists else {}

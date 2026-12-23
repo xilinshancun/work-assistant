@@ -285,9 +285,17 @@ comes from the message time in `inbound.timezone` at acceptance. For example,
 a synthetic question at 09:15 in the 示例组 topic appears under that day's
 folder with a name starting `09-15-00 · 示例组 · 话题`. Set `group_names`
 for recognizable names. Unnamed groups display 群聊. Only owner deep tasks
-also appear as agent tabs. Guest runs stay in their sandbox. The listener
-creates the day's workspace with its first deep task. On a day without one,
-open the dated folder as a workspace yourself.
+also appear as agent tabs. Guest runs stay in their sandbox.
+
+**Daily workspace.** The listener creates one workspace per day, shortly after
+the day's first record, whoever asked. A background thread does this, so a slow
+or stopped Paseo delays no receipt, card or answer. It only handles today in
+`inbound.timezone` and does nothing with `host=none`. After a failed attempt it
+waits 10, 30, 130, 300 and 900 seconds, then 30 minutes between attempts, and
+stops after 20 attempts that day. Restarting the listener retries at once but
+does not reset the 20. If the day ends first, or all attempts fail, open the
+dated folder as a workspace yourself. A later deep task that day can also create
+it. If you archive today's workspace, only a deep task creates a replacement.
 
 Set `group_history_dir` to a private directory outside the source repository
 and guest read root. It defaults to `<state_dir>/inbound-history`. Set
@@ -480,11 +488,14 @@ successful listing no longer contains that ID, the workspace was archived or
 removed. The listener then uses the sole remaining workspace for that folder,
 or creates one. A failed listing never counts as absence. After an ambiguous
 or interrupted creation, the listener waits 120 seconds and lists again before
-it may create a workspace. If several workspaces share the day folder and none
+it may create a workspace. The background thread and deep tasks share this record
+and a lock, so they never create two at once. If several workspaces share the day folder and none
 is the recorded one, archive all but one and ask again.
 
-Guest messages, quick answers and notices never call Paseo. Both queries before
-a launch, the workspace listing and the label lookup, time out after 10 seconds.
+Handling guest messages, quick answers and notices never calls Paseo. Both queries
+before a launch, the workspace listing and the label lookup, time out after
+10 seconds, and creating a workspace after 20. While the background thread is
+working on the workspace, a deep task checks again every 2 seconds.
 If one fails, or an earlier creation is still settling, the question waits while
 other messages continue. The listener retries after 2, 10, 30 and 120 seconds.
 Nothing has been launched at this point. It then replies “暂时连不上 Paseo”.

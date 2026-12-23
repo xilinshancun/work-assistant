@@ -67,7 +67,8 @@ def subprocess_environment(env=None, inherit_env=True):
     return overlay, diagnostics
 
 
-def execute(argv, prompt, cwd, env=None, timeout=600, pass_fds=(), max_bytes=2 * 1024 * 1024, inherit_env=True):
+def execute(argv, prompt, cwd, env=None, timeout=600, pass_fds=(), max_bytes=2 * 1024 * 1024, inherit_env=True, cancel=None):
+    """Another thread may set the `cancel` event to kill the process group early."""
     if type(argv) is not list or not argv or any(type(a) is not str for a in argv):
         raise ValueError("argv must be a string list")
     started = time.monotonic()
@@ -76,6 +77,8 @@ def execute(argv, prompt, cwd, env=None, timeout=600, pass_fds=(), max_bytes=2 *
               "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "shell": False}
     if os.name == "posix":
         kwargs.update(start_new_session=True, pass_fds=tuple(pass_fds))
+    if cancel is not None and cancel.is_set():
+        raise ProcessLaunchError("cancelled before launch")
     try:
         proc = subprocess.Popen(argv, **kwargs)
     except OSError as exc:
@@ -133,7 +136,7 @@ def execute(argv, prompt, cwd, env=None, timeout=600, pass_fds=(), max_bytes=2 *
     try:
         deadline = started + timeout
         while proc.poll() is None:
-            if time.monotonic() >= deadline or overflow.is_set():
+            if time.monotonic() >= deadline or overflow.is_set() or (cancel is not None and cancel.is_set()):
                 timed_out = time.monotonic() >= deadline
                 kill()
                 break

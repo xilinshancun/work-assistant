@@ -9,6 +9,12 @@ class NoHost:
     def ensure_day(self, day, folder):
         return None
 
+    def day_recorded(self, folder):
+        return True  # Nothing to create.
+
+    def cancel_with(self, event):
+        pass
+
     def start_task(self, day_ref, title, prompt_file, labels):
         raise NotStarted('no deep-task host')
 
