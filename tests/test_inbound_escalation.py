@@ -69,6 +69,60 @@ class Blocks(unittest.TestCase):
             with self.subTest(kind=marker[:2]):
                 self.assertEqual(esc.clean('请核查'+marker+'，再确认。'),'请核查[已隐藏]，再确认。')
 
+    def test_ordinary_labels_and_names_stay_readable(self):
+        for text in ('AK=/SK=由谁提供','AK：/SK：由谁提供','AK=由谁提供','负责人/PM/QA谁签字',
+                     '开发/test/prod环境哪个先上','确认文档/API/SDK三处是否一致','React/Next.js',
+                     '前端/Next.js是否升级','inbound_escalation.py','inbound_deadline','日志/data由谁看',
+                     '方案A:/方案B:选哪个','risk:3 由谁跟进'):
+            with self.subTest(text=text):
+                self.assertEqual(esc.clean(text),text)
+
+    def test_key_values_hide_only_ascii_values(self):
+        for raw,expected in [('AK=abc123，SK=def456由谁轮换','[已隐藏]，[已隐藏]由谁轮换'),
+                             ('AK：abc123由谁轮换','[已隐藏]由谁轮换'),('sk: a!b$c%d由谁','[已隐藏]由谁'),
+                             ('AK=abc/SK=def由谁','[已隐藏]/[已隐藏]由谁'),('AK=SK=abc由谁','AK=[已隐藏]由谁')]:
+            with self.subTest(raw=raw):
+                self.assertEqual(esc.clean(raw),expected)
+        for name in ('access_key','secret_key','access_key_id','secret_access_key','SECRET_ACCESS_KEY'):
+            for sign in '=:：':
+                with self.subTest(name=name,sign=sign):
+                    self.assertEqual(esc.clean('核对'+name+sign+'fixture/02+==由谁轮换'),'核对[已隐藏]由谁轮换')
+
+    def test_rooted_paths_hide_chinese_segments(self):
+        for raw,expected in [('/data/共享盘/机密目录','[已隐藏]'),('~/工作/机密.md','[已隐藏]'),
+                             ('请看/data/共享盘/机密目录由谁负责','请看[已隐藏]由谁负责'),
+                             ('请看~/工作/机密.md是否公开','请看[已隐藏]是否公开'),
+                             ('核对/srv/a目录/b.txt，再确认','核对[已隐藏]，再确认'),
+                             ('核对/Users/示例/文档/机密','核对[已隐藏]'),
+                             (r'C:\用户\机密.md可读','[已隐藏]可读'),
+                             ('核对/工具/run.sh设置','核对/工具[已隐藏]设置')]:
+            with self.subTest(raw=raw):
+                self.assertEqual(esc.clean(raw),expected)
+        for root in ('Users','home','Volumes','opt','etc','private','tmp','var','usr','data','mnt','srv','root'):
+            with self.subTest(root=root):
+                self.assertEqual(esc.clean('核对/'+root+'/fixture位置'),'核对[已隐藏]位置')
+
+    def test_identifiers_need_an_id_shape(self):
+        for raw in ('inbound_'+'a'*32,'inbound_deadbeef','omt_fixture','cli_fixture'):
+            with self.subTest(raw=raw):
+                self.assertEqual(esc.clean('核对'+raw+'由谁'),'核对[已隐藏]由谁')
+        self.assertEqual(esc.clean('inbound_'+'a'*32+'_tail'),'[已隐藏]_tail')
+
+    def test_url_keeps_attached_chinese_text(self):
+        for raw,expected in [('请看https://example.invalid/a?b=c是否公开','请看[已隐藏]是否公开'),
+                             ('请看https://example.invalid，由谁确认','请看[已隐藏]，由谁确认'),
+                             ('[说明](https://example.invalid/a)由谁写','[说明]([已隐藏])由谁写'),
+                             ('https://example.invalid/文档/secret由谁写','[已隐藏]由谁写'),
+                             ('SK=https://example.invalid/a由谁写','SK=[已隐藏]由谁写')]:
+            with self.subTest(raw=raw):
+                self.assertEqual(esc.clean(raw),expected)
+
+    def test_visible_items_take_display_slots_before_hidden_ones(self):
+        lines=['/tmp/item'+str(i) for i in range(5)]+['审批日期','指定人选']
+        _,items,reason,omitted=esc.parse_with_count('<<待确认>>\n'+'\n'.join(lines)+'\n<</待确认>>')
+        self.assertEqual(items,['[已隐藏]']*3+['审批日期','指定人选'])
+        self.assertEqual((reason,omitted),(False,2))
+
     def test_list_marks_preserve_numbers_and_emphasis(self):
         for text in ('12.31 前给出密钥','12.31前确认','2.0 是否上线','3.0版本是否发布',
                      '3、5 两项需要审批','-20% 预算','*重要* 是否同意','12/30'):
@@ -228,7 +282,7 @@ class Forwarding(unittest.TestCase):
                 self.assertNotIn('待',self.replies[-1][2])
         self.assertEqual(len(self.replies),6)
 
-    def test_all_hidden_skipped_and_config_cleaned_once(self):
+    def test_all_hidden_forwards_count_and_config_cleaned_once(self):
         self.options.update(guest_owner_label='~/x',guest_card_note='说明 docs/a.md')
         self.engine=self.new_engine()
         self.assertEqual(esc.owner_label(self.engine.settings),'负责人')
@@ -238,8 +292,9 @@ class Forwarding(unittest.TestCase):
             self.assertIn('说明 [已隐藏]',card)
             if i==1:
                 self.assertEqual(done['data']['escalation_parse'],'all_hidden')
-                self.assertNotIn('escalation',done['data'])
-        self.assertEqual(len(self.replies),4)
+                self.assertEqual(done['data']['escalation']['items'],[])
+                self.assertEqual(done['data']['escalation']['hidden'],2)
+        self.assertEqual(len(self.replies),5)
 
     def test_inbound_parent_never_shows_internal_session(self):
         earlier=self.question()
@@ -290,12 +345,46 @@ class Forwarding(unittest.TestCase):
                 self.assertIn('另有 2 项未列出',content)
                 self.assertNotIn('6. 六',content)
 
-    def test_hidden_first_five_still_report_omissions_without_dm(self):
+    def test_all_hidden_items_notify_owner_with_count_only(self):
+        history=self.root/'history'
+        history.mkdir(mode=0o700)
+        self.options['group_history_dir']=str(history)
+        self.engine=self.new_engine()
         text='正文\n<<待确认>>\n'+'\n'.join('/tmp/item'+str(i) for i in range(7))+'\n<</待确认>>'
-        done=self.engine.final(self.question(),text)
-        self.assertEqual(done['data']['escalation_parse'],'all_hidden')
-        self.assertEqual(len(self.replies),1)
-        self.assertIn('另有 2 项未列出',self.replies[0][2])
+        for i,sender in enumerate(('user','bot')):
+            done=self.engine.final(self.question(i,sender_type=sender),text)
+            self.assertEqual(done['data']['escalation_parse'],'all_hidden')
+            self.assertEqual(len(self.replies),2*i+2)
+            self.assertEqual(self.replies[-1][1],'ou_owner')
+            exported=next(history.glob('*'+done['id'][8:16]+'.txt')).read_text()
+            for content in (self.replies[-2][2],self.replies[-1][2],exported,dumps(done['data'])):
+                self.assertNotIn('/tmp/item',content)
+            for content in (self.replies[-2][2],self.replies[-1][2],exported):
+                self.assertIn('有 7 项内容已隐藏，请查看原消息核对。',content)
+
+    def test_all_hidden_items_obey_hourly_cap(self):
+        self.options['owner_escalation_max_per_hour']=1
+        self.engine=self.new_engine()
+        text='正文\n<<待确认>>\n/tmp/item\n<</待确认>>'
+        self.engine.final(self.question(),text)
+        done=self.engine.final(self.question(1),text)
+        self.assertEqual(done['data']['escalation']['reason'],'capped')
+        self.assertEqual(len(self.replies),3)
+
+    def test_draft_card_replace_only_before_freeze(self):
+        r=self.question()
+        path=self.store.root/'inbound'/r['id']/'final.json'
+        path.write_text('未冻结的旧草稿')
+        with patch.object(self.engine,'reply',side_effect=KeyboardInterrupt),self.assertRaises(KeyboardInterrupt):
+            self.engine.final(r,'新答复')
+        frozen=self.store.get(r['id'])
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        self.assertIn('新答复',path.read_text())
+        path.write_text('被改写')
+        with self.assertRaises(inbound.ProtocolError):
+            self.engine.final(frozen,'第二次答复')
+        self.assertEqual(path.read_text(),'被改写')
+        self.assertEqual(self.replies,[])
 
     def test_pre_freeze_dm_plan_replaced_after_timezone_change(self):
         self.options['timezone']='UTC'

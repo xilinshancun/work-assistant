@@ -16,44 +16,100 @@ OWNER_ID = re.compile(r'ou_[A-Za-z0-9_-]{1,197}')
 REASONS = {'disabled': '已关闭', 'capped': '已达每小时上限', 'invalid_owner': '负责人账号无效', 'sender_capped': '已达个人上限'}
 
 
-# Match the path span, not the surrounding Chinese sentence or its punctuation.
+# A private-use character stands in for hidden spans until every pass has run,
+# so one pass cannot consume the label written by another.
+MASK = '\ue000'
+CJK = r'[\u3400-\u9fff\uf900-\ufaff]'
+ROOTS = ('Users', 'users', 'home', 'Volumes', 'volumes', 'opt', 'etc', 'private', 'tmp', 'var',
+         'usr', 'data', 'mnt', 'srv', 'root')
+ASCII_NAME = r'[a-zA-Z0-9_.$+%~<>=-]'
+# These words usually resume the sentence after a Chinese directory name.
+RESUME = r'(?:由哪|谁|由谁|是|可否|能否|能不能|要不要|需不需要|需要|怎么|如何|什么|哪|吗|请确认|请问|请核|请看)'
+NAME = r'(?:(?!' + RESUME + r')[\w.$+%~<>=-])'
+# After a known root, Chinese segments belong to the path. Limits: a path ends at
+# whitespace, punctuation or a RESUME word, so the rest of a directory name that
+# contains one stays visible. A last segment that starts in ASCII without a file
+# extension ends at its first Chinese character (/data/x目录 leaves 目录). Any other
+# Chinese text directly after the path is hidden with it.
+ROOTED = (r'(?:/(?:' + '|'.join(ROOTS) + r')|~|\.\.?|[a-zA-Z]:(?=\\)|[c-zC-Z]:(?=/))(?=[\\/])'
+          r'(?:[\\/](?:' + NAME + r'+(?=[\\/])|' + NAME + r'+\.[a-zA-Z][a-zA-Z0-9_-]*'
+          r'|(?=' + CJK + r')' + NAME + r'+|' + ASCII_NAME + r'*))+')
 # Slash-separated names need a file extension. Numeric suffixes are often versions.
 PATH = re.compile(
-    r'(?<![a-zA-Z0-9_./~\\-])'
-    r'(?:/(?:Users|home)/[\w.<>-]+/[a-zA-Z0-9_.$+%~<>/\\=-]*'
+    r'(?<![a-zA-Z0-9_./~\\-])(?:' + ROOTED +
     r'|(?:[a-zA-Z]:[\\/]|(?:~|\.\.?)?/|\\)[a-zA-Z0-9_.$+%~<>/\\=-]+'
     r'|[a-zA-Z0-9_.$+%~-]+(?:[\\/][a-zA-Z0-9_.$+%~-]+)+)')
-PRIVATE_ID = re.compile(r'(?<![a-zA-Z0-9_])(?:inbound_[a-fA-F0-9]+|o[cum]_[a-zA-Z0-9_-]+)')
-KEY_VALUE = re.compile(r"""(?i)(?<![a-z0-9_])(?:ak|sk)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,，。；;、）)]+)""")
-URL = re.compile(r'(?i)://|www\.|https?:|^(?:mailto|ftp|file|data|tel):')
+# Product names whose suffix is not a file extension, as in React/Next.js.
+PRODUCT = re.compile(r'(?:Node|Next|Vue|Nuxt|Nest|React|Express|Three|Angular|Electron|D3)\.js|(?:ASP)?\.NET')
+PRIVATE_ID = re.compile(
+    r'(?<![a-zA-Z0-9_])(?:inbound_(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8,}(?![a-zA-Z0-9_]))'
+    r'|(?:o[cum]|omt|cli)_[a-zA-Z0-9_-]+)')
+KEY_NAME = r'(?:secret_access_key|access_key_id|access_key|secret_key|ak|sk)'
+NEXT_KEY = KEY_NAME + r'\s*[=:：]'
+# An unquoted value is an ASCII run with a letter or digit. It ends before another
+# key label, so AK=/SK= has no value and AK=x/SK=y has two.
+KEY_VALUE = re.compile(
+    r"""(?i)(?<![a-z0-9_])""" + KEY_NAME + r"""\s*[=:：]\s*(?:"[^"]*"|'[^']*'"""
+    r"""|(?!/*""" + NEXT_KEY + r""")(?=[!-~]*[a-z0-9])(?:(?!/+""" + NEXT_KEY + r""")[!#-&*+\--:<-~])+)""")
+URL_CHAR = r'[!#-;=?-_a-~]'
+# A Chinese segment belongs to a URL only between two slashes.
+URL = re.compile(
+    r'(?i)(?:(?<![a-z0-9])[a-z][a-z0-9+.-]{0,20}://|://|(?<![a-z0-9])(?:www\.|https?:)'
+    r'|(?<![a-z0-9_])(?:mailto|ftp|tel):(?=[!-~])|(?<!\S)(?:file|data):(?=[!-~]))'
+    r'(?:' + URL_CHAR + r'|(?<=/)' + NAME + r'+(?=/))*')
+
+
+def mask_url(match):
+    raw = match.group()
+    return MASK + raw[len(raw.rstrip('.,;:!?)]}\'')):]
 
 
 def mask_path(match):
     raw = match.group()
     path = raw.rstrip('.')
-    extension = re.search(r'\.[a-zA-Z][a-zA-Z0-9_-]*$',path.rsplit('/',1)[-1])
-    # A single word after Chinese text can be a second label, as in 文档/API.
-    if (path.startswith('/') and '/' not in path[1:] and not extension and match.start()
-            and re.match(r'[\u3400-\u9fff\uf900-\ufaff]',match.string[match.start()-1])):
+    before = match.string[:match.start()][-1:]
+    if not path.strip('~./') or re.fullmatch(r'[a-zA-Z]:[\\/]',path):
         return raw
-    if ('\\' in path or path.startswith(('/', './', '../', '~/')) or re.match(r'^[a-zA-Z]:/',path)
-            or extension):
-        return HIDDEN + raw[len(path):]
+    names = re.split(r'[\\/]',path)
+    extension = re.search(r'\.[a-zA-Z][a-zA-Z0-9_-]*$',names[-1])
+    if PRODUCT.fullmatch(names[-1]) and '\\' not in path:
+        # src/Next.js can be a file. Capitalized labels before the name cannot.
+        labels = names[:-1]
+        if path.startswith('/') and re.match(CJK,before):
+            labels = labels[1:]
+        if all(re.match('[A-Z0-9.]',label) for label in labels):
+            return raw
+    if path.startswith('/') and '\\' not in path:
+        # In AK=/SK=, the slash separates two empty labels.
+        if before and before in '=:：' and re.fullmatch(r'(?i)/+' + KEY_NAME + '=?',path):
+            return raw
+        # Slashes after Chinese text usually separate labels, as in 文档/API/SDK.
+        # Even a known root name is a label when nothing follows it.
+        if (re.match(CJK,before) and not extension
+                and ('/' not in path[1:] or path.lstrip('/').split('/')[0] not in ROOTS)):
+            return raw
+    if '\\' in path or path.startswith(('/', './', '../', '~/')) or re.match(r'^[a-zA-Z]:/',path) or extension:
+        return MASK + raw[len(path):]
     return raw
 
 
 def clean(value):
     """Keep ordinary slashes and dotted names while hiding links, identifiers and paths."""
-    value = value.replace(OPEN, '').replace(CLOSE, '')
-    value = KEY_VALUE.sub(HIDDEN,value)
-    value = ' '.join(HIDDEN if URL.search(part) else PATH.sub(mask_path,part) for part in value.split())
-    value = answer_text(PRIVATE_ID.sub(HIDDEN,value))
+    value = value.replace(MASK, '').replace(OPEN, '').replace(CLOSE, '')
+    value = KEY_VALUE.sub(MASK, URL.sub(mask_url, value))
+    value = ' '.join(PATH.sub(mask_path, part) for part in value.split())
+    value = answer_text(PRIVATE_ID.sub(MASK, value).replace(MASK, HIDDEN))
     try:
         outbound_guard(value)
         value.encode('utf-8')
     except ValueError:
         return HIDDEN
     return value
+
+
+def visible(item):
+    """Hidden labels and leftover punctuation tell the owner nothing."""
+    return re.search(r'\w', re.sub(r'\[(?:已隐藏|HOME|REDACTED|WEBHOOK)\]', '', item)) is not None
 
 
 def shorten(text, limit):
@@ -66,7 +122,7 @@ def parse(text):
 
 
 def parse_with_count(text):
-    """Count distinct items beyond the display limit without storing their contents."""
+    """Also count items beyond the display limit, or every item when all are hidden."""
     lines = text.splitlines()
     markers = []
     body_lines = []
@@ -88,25 +144,19 @@ def parse_with_count(text):
     start,end = markers
     body = '\n'.join(line for i,line in body_lines if i < start or i >= end).rstrip()
     items, seen = [], set()
-    has_visible_text = False
-    omitted = 0
     for line in lines[start+1:end]:
         raw = ' '.join(LIST_MARK.sub('',line.lstrip(),count=1).split())
         if not raw or raw in seen:
             continue
         seen.add(raw)
-        if len(items) == 5:
-            omitted += 1
-            continue
         item = clean(raw)
         if item:
-            has_visible_text |= any(word != HIDDEN for word in item.split())
-            items.append(shorten(item,80))
-    if items and not has_visible_text:
-        if omitted:
-            body = (body + f'\n前五项待确认内容已隐藏，另有 {omitted} 项未列出。').strip()
-        return body, [], 'all_hidden', omitted
-    return body, items, False, omitted
+            items.append(item)
+    if items and not any(map(visible, items)):
+        return body, [], 'all_hidden', len(items)
+    # Readable items take the display slots first. Shown items keep their order.
+    chosen = sorted(sorted(range(len(items)), key=lambda i: not visible(items[i]))[:5])
+    return body, [shorten(items[i],80) for i in chosen], False, len(items) - len(chosen)
 
 
 def owner_label(settings):
@@ -139,7 +189,13 @@ def decide(settings, items, records, at, sender):
     return dict(items=items, owner_open_id=owner, forwarded=reason is None, reason=reason)
 
 
+def heading(decision):
+    return '待确认事项' if decision.get('hidden') else '以下几项'
+
+
 def numbered(decision):
+    if decision.get('hidden'):
+        return f"有 {decision['hidden']} 项内容已隐藏，请查看原消息核对。"
     lines = [f'{index}. {item}' for index, item in enumerate(decision['items'], 1)]
     if decision.get('omitted'):
         lines.append(f"另有 {decision['omitted']} 项未列出。")
@@ -159,7 +215,7 @@ def group_tail(decision, label):
     if decision['forwarded']:
         tail.append(mention(decision['owner_open_id']))
     verb = '已转给' if decision['forwarded'] else '需要'
-    tail.append(plain(join_label('以下几项'+verb,label,'确认：\n') + numbered(decision)))
+    tail.append(plain(join_label(heading(decision)+verb,label,'确认：\n') + numbered(decision)))
     return tail
 
 
@@ -169,10 +225,10 @@ def text_mention(target):
 
 def text_tail(decision, label):
     if decision['forwarded']:
-        heading = '以下几项已转给 ' + text_mention(decision['owner_open_id']) + ' 确认：'
+        title = heading(decision) + '已转给 ' + text_mention(decision['owner_open_id']) + ' 确认：'
     else:
-        heading = join_label('以下几项需要',label,'确认：')
-    return '\n\n' + heading + '\n' + numbered(decision)
+        title = join_label(heading(decision)+'需要',label,'确认：')
+    return '\n\n' + title + '\n' + numbered(decision)
 
 
 def related(event, outgoing):

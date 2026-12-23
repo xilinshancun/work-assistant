@@ -28,6 +28,10 @@ class Store:
         self.db = sqlite3.connect(str(self.root / "state.sqlite3"), timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
+        -- Recovery trusts a committed `sending` row, so it must survive power loss.
+        -- WAL defaults to synchronous=NORMAL here, and macOS needs F_FULLFSYNC.
+        PRAGMA synchronous=FULL;
+        PRAGMA fullfsync=ON;
         PRAGMA foreign_keys=ON;
         PRAGMA journal_mode=WAL;
         PRAGMA busy_timeout=10000;

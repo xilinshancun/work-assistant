@@ -135,9 +135,17 @@ the source group.
   the list in the group without mentioning or messaging the owner.
 - The listener parses one decision block from guest runs started with
   `guest_prompt_version` 2 or later. It keeps any text after the block in
-  the answer. Malformed markers or a fully hidden list disable forwarding.
-  Older runs keep their original text. The listener displays the first
-  five distinct items as plain text and reports how many more it omitted.
+  the answer. Malformed markers disable forwarding. Older runs keep their
+  original text. The listener displays up to five distinct items as plain
+  text, choosing items with readable text first, and reports how many more
+  it omitted. If links, paths, IDs or keys make every item unreadable, the
+  group card and the DM give only the number of hidden items and ask the
+  owner to check the original message. The hourly caps still apply.
+- Masking is pattern-based. Chinese directory names are hidden after a known
+  root such as `/data` or `~/`, up to whitespace, punctuation or a word that
+  resumes the sentence, such as “由谁” or “是否”. A last segment that starts
+  in ASCII and has no file extension ends at its first Chinese character.
+  In a URL, a Chinese segment is hidden only between two slashes.
   Treat the items as model suggestions.
   They cannot select recipients, authorize work or launch a task. The
   guest keeps read-only access.

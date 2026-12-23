@@ -715,9 +715,10 @@ class Engine:
         if guest and data.get('guest_prompt_version',0)>=2:
             text,items,reason,omitted=escalation.parse_with_count(text)
             if reason:plan['escalation_parse']=reason
-            if items:
-                if not text.strip():text='以下几项需要确认。'
-                plan=self.plan_escalation(record,items,omitted)
+            hidden=omitted if reason=='all_hidden' else 0
+            if items or hidden:
+                if not text.strip():text='有事项需要确认。' if hidden else '以下几项需要确认。'
+                plan.update(self.plan_escalation(record,items,0 if hidden else omitted,hidden))
                 if not bot_text:
                     tail=escalation.group_tail(plan['escalation'],escalation.owner_label(self.settings))
         text=strip_signature(text,self.conf.get('publisher',{}).get('card_signature'))
@@ -998,11 +999,12 @@ class Engine:
         if state=='exhausted':return self._finish_delivery(record,'final_failed')
         return self._finish_delivery(record,data['completion_status'] if verified else 'final_unknown')
 
-    def plan_escalation(self,record,items,omitted=0):
+    def plan_escalation(self,record,items,omitted=0,hidden=0):
         """Reserve the hourly slot and all DM variants with the group final."""
         at=now()
         decision=escalation.decide(self.settings,items,self.records,at,record['data']['event']['sender_id'])
         if omitted:decision['omitted']=omitted
+        if hidden:decision['hidden']=hidden
         plan={'escalation':decision}
         if not decision['forwarded']:return plan
         event=record['data']['event']
@@ -1086,7 +1088,7 @@ class Engine:
         raw=_reply_bytes(text,msg_type)
         if delivery is None:delivery={}
         path=self.store.root/'inbound'/record['id']/('final.json' if msg_type=='interactive' else 'final.txt')
-        private_write(path,raw,replace=msg_type=='text' and not record['data'].get('final_text_hash'))
+        private_write(path,raw,replace=not record['data'].get('final_text_hash'))
         record=self.save(record,status='finalizing',completion_status=status,final_msg_type=msg_type,
                          final_text_hash=digest(raw),final_delivery=delivery,final_truncated=truncated,**(plan or {}))
         record=self.reply(record,'final',text,msg_type,delivery=delivery)

@@ -225,6 +225,15 @@ class RunTests(Base):
         run_task(self.s, fake, ident, followup="Please check one more synthetic file")
         self.assertEqual(fake.calls[1][1]["session_id"], "test-session")
 
+    def test_every_store_connection_survives_power_loss(self):
+        other = Store(self.s.root)
+        self.addCleanup(other.close)
+        reopened = Store(self.root / "state")
+        self.addCleanup(reopened.close)
+        for store in (self.s, other, reopened):
+            self.assertEqual(store.db.execute("PRAGMA synchronous").fetchone()[0], 2)
+            self.assertEqual(store.db.execute("PRAGMA fullfsync").fetchone()[0], 1)
+
     def test_concurrent_task_and_workspace_and_fencing(self):
         other = Store(self.s.root)
         self.addCleanup(other.close)
