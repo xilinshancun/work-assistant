@@ -11,7 +11,7 @@ import time
 
 from .inbound_images import attachment_bytes
 from .inbound_progress import STDOUT_LIMIT
-from .inbound_paseo import private_write
+from .hosts.base import private_write
 from .util import dumps, strict_json, redact
 
 

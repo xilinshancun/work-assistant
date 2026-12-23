@@ -13,9 +13,9 @@ access to other chats or retries of uncertain actions.
 Use [the synthetic example](../examples/config.inbound.example.json) as a template
 in ignored private local configuration. Configure your own official Lark CLI
 securestore/profile and application, owner open_id, approved test chat and existing
-project ID with an explicit `read` grant. The project workspace must be an exact
-Git root with a valid HEAD. `worktree_root` must be outside that source workspace;
-directories, results and unapplied changes remain private and are not removed.
+project ID with an explicit `read` grant.
+Use an existing project directory. Keep the old `worktree_root` setting outside
+the project while resolving tasks launched by earlier versions.
 Keep the same durable `state_dir` for every instance of this application; its
 per-app flock and event/message deduplication live there. Never run another copy
 with a different state directory to bypass an unresolved action.
@@ -23,10 +23,14 @@ with a different state directory to bypass an unresolved action.
 Install and authenticate official `lark-cli` separately, and configure the app's
 long connection, `im.message.receive_v1` subscription, bot feature, owner access
 and the appropriate DM/group-mention permissions in your own tenant. This module
-does not change subscriptions/scopes in the application console. Paseo must be
+does not change subscriptions/scopes in the application console. With the default `inbound.host=paseo`, Paseo must be
 installed and its local daemon authenticated/configured separately. It discovers
 the standard macOS executable when `paseo_argv` is omitted, otherwise uses PATH;
-the example deliberately uses PATH.
+the example deliberately uses PATH. With `host=none`, skip the Paseo setup.
+Quick answers, guest answers and the local ledger still work. When an owner
+question needs deeper analysis, the reply explains that no host is configured.
+Host selection is part of the authorization hash. Finish pending actions
+before switching hosts.
 
 Set `inbound.gpt_provider` to an existing Paseo provider. By default,
 `codex` and `codex-b` are allowed. To allow another trusted alias, add it to
@@ -274,21 +278,44 @@ in `pruned`. The owner must fix the repository before it can be read.
 A file listing also reports `index_error` if indexing a unit times out.
 In either case, the reader continues with the other units.
 
-To collect owner group tasks in one Paseo project, set `paseo_project_id` to its ID.
-Keep `project_id` pointed at the local project with the read grant. The listener
-names each workspace with the message date, time and group label. You can map
-chat IDs to labels in `group_names`. Other groups use the last six characters of
-their chat ID. Labels never grant access.
+To find a conversation, open **YYYY-MM-DD · 群聊记录** in Paseo and choose
+its Markdown file in **Files**. Each accepted group exchange and owner DM
+has one file, including quick answers, guest answers and notices. The date
+comes from the message time in `inbound.timezone` at acceptance. For example,
+a synthetic question at 09:15 in the 示例组 topic appears under that day's
+folder with a name starting `09-15-00 · 示例组 · 话题`. Set `group_names`
+for recognizable names. Unnamed groups display 群聊. Only owner deep tasks
+also appear as agent tabs. Guest runs stay in their sandbox.
 
-For a searchable copy, set `group_history_dir` to a private directory you own
-(mode 0700), outside the source repository. Each verified group reply produces
-one 0600 text file with the sender class, question and displayed answer, including
-guest exchanges. The export omits the mention and marks shortened answers
-with “已截断”. If the listener exhausts the preflight retries for a separate
-reply, the file labels the draft “回复未发出”. The export excludes DMs and
-notices.
-A local file error cannot trigger a second send. Keep the original journal for
-delivery status and recovery.
+Set `group_history_dir` to a private directory outside the source repository
+and guest read root. It defaults to `<state_dir>/inbound-history`. Set
+`paseo_project_id` to group the daily workspaces under an existing Paseo
+project. Keep `project_id` pointed at the local project with the read grant.
+The listener opens only dated subfolders, never the service directory itself.
+Day directories use mode 0700. Generated Markdown and `index.json` use 0600.
+Treat both as private, replaceable views. Filenames and agent titles include
+a shortened question. The ledger omits Feishu IDs and generated mentions.
+It shows the frozen reply body even when delivery is uncertain. Check the
+header for 处理中 (pending), 已回复 (verified), 结果待确认 (unknown) or
+未完成 (incomplete). A proven unsent draft carries the label 回复未发出.
+A separate line tracks the owner DM for decision items.
+A projection failure records `history_error` without resending the reply.
+
+**Migration.** Make any change to `group_history_dir` in the same restart as
+this deployment. Older hashes included the directory. Resolve older in-flight
+work under its original settings first. With the listener stopped, preview
+the rebuild and check the day and archive counts before applying it.
+
+```sh
+python3 -m work_assistant.inbound ledger rebuild --day 2026-06-01 --config config.local.json
+python3 -m work_assistant.inbound ledger rebuild --day 2026-06-01 --apply --config config.local.json
+```
+
+Omit `--day` for all dates. Rebuild reads the local journal and private
+artifacts. A missing artifact leaves a status summary. After regeneration,
+matching old text exports in the configured root move into `_legacy/`.
+Keep the original journal. Rebuild neither sends messages nor creates
+workspaces. Open a rebuilt folder manually for a historical date.
 
 After reviewing local configuration and enabling it explicitly:
 
@@ -412,13 +439,26 @@ All send verification and unknown-outcome rules are inherited. An unknown ack is
 never reposted, but does not itself prevent deep processing. At most one unresolved
 deep task is admitted; other requests receive a busy final and remain needs_user.
 
-The listener saves the authorized request privately and creates a detached
-Git worktree at the trusted project's HEAD. It checks for an existing agent
-with `ls --all --global --label wa_event=KEY --json`. When a group reply has a
-`paseo_project_id`, the listener creates a workspace in that project, verifies
-the checkout path and saves the workspace ID before calling `run --workspace`.
-Other requests use `run --new-workspace local --cwd`. The listener records
-launch intent before either command. Raw user text stays off the command line.
+The listener looks up the day's workspace by path and name, records intent
+before creation and stores the workspace ID. After an ambiguous creation it
+can only look up the same workspace. Multiple matches require inspection.
+Owner DMs and group tasks share this workspace as their working directory.
+The listener saves the request privately, checks for an existing agent by
+`wa_event=KEY` and records launch intent before `run --workspace`. Only a
+sanitized short title and trusted file instructions enter the command line.
+Each task has a private `tasks/<id8>/` folder. The agent may read the granted
+project. The current read-only grant forbids code changes. A future task
+with explicit edit permission would need a separate worktree under its folder.
+
+To add another host, implement [Host](../work_assistant/hosts/base.py) and
+register it in [hosts](../work_assistant/hosts/__init__.py) and configuration
+validation. Resolve a day folder before starting a task. Bind inspection,
+tool logs and explicit stop to the original task ID and working directory.
+Use label lookup to reconcile a missing launch acknowledgement. Distinguish
+a proven non-start (`NotStarted`), an ambiguous mutation (`Unknown`), a
+transient read error (`QueryError`) and an invalid response (`ProtocolError`).
+Only read-only checks may repeat after an unknown outcome.
+
 Paseo's `created` acknowledgement is not task completion. After launch only the
 known ID is polled; no `send` or new prompt occurs during recovery. Caller PASEO_*
 scope is excluded from child CLI environment to avoid inheriting another session.
@@ -426,7 +466,7 @@ scope is excluded from child CLI environment to avoid inheriting another session
 Paseo does not expose a structured final via `logs --json`; it is human text.
 `run --output-schema` is deliberately forbidden because it cannot combine with
 `--no-wait` and internally sends retry prompts. Instead the request specifies the
-sole writable result artifact `.wa-inbound-result.json` at the isolated Git root:
+sole writable result artifact `.wa-inbound-result.json` inside the task folder:
 
 ```json
 {"schema":"wa.inbound.result.v1","key":"inbound_SYNTHETIC","nonce":"RANDOM_NONCE","outcome":"answered","answer":"Synthetic result"}
@@ -447,14 +487,13 @@ Malformed protocol or mismatched agent/workspace identity still stops immediatel
 This read-only recovery never retries `run` or message writes. Agent wait timeouts keep
 waiting without prompts; error/permission states yield needs_user diagnostics,
 never the artifact answer. Missing/invalid final also yields needs_user without
-repair prompts. Full `git status --porcelain=v1 -z --untracked-files=all
---ignored=matching` is checked, excluding only the exact root result path marked
-`?? .wa-inbound-result.json` or `!! .wa-inbound-result.json`.
-Any other change is retained, recorded needs_user and described as unapplied;
-changed HEAD is rejected. No edits are applied/merged/cleaned automatically.
+repair prompts. The new task directory starts empty. Any entry besides the
+exact result file is recorded as an unapplied change and requires review.
+Old running tasks retain their frozen worktree, HEAD and Git status checks.
+No changes are applied, merged or cleaned automatically.
 
 The immutable request permits the deep GPT to use one level of CC/Codex children
-only in the same isolated workspace, inheriting the identical read/external-effect
+only in the same task folder, inheriting the identical read/external-effect
 restrictions and prohibiting grandchildren. Both permission modes rely on these
 instructions for read-only behavior. Agents run as the same OS user and may
 access other local files or services. Only owner messages can enter this path. Choose the group scope

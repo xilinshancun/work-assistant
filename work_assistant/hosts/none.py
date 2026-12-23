@@ -1,0 +1,25 @@
+"""Ledger-only operation."""
+from .base import NotStarted
+
+
+class NoHost:
+    def validate(self):
+        pass
+
+    def ensure_day(self, day, folder):
+        return None
+
+    def start_task(self, day_ref, title, prompt_file, labels):
+        raise NotStarted('no deep-task host')
+
+    def lookup(self, key, cwd):
+        raise NotStarted('no deep-task host')
+
+    def inspect(self, task):
+        raise NotStarted('no deep-task host')
+
+    def tool_logs(self, task, offset):
+        raise NotStarted('no deep-task host')
+
+    def stop(self, task):
+        raise NotStarted('no deep-task host')

@@ -12,6 +12,9 @@
   },
   "inbound": {
     "enabled": false,
+    "host": "paseo",
+    "group_history_dir": "../work-assistant-history",
+    "paseo_project_id": "prj_REPLACE_WITH_YOUR_PROJECT",
     "timezone": "Asia/Shanghai",
     "group_ack_policy": "card",
     "group_final_delivery": "patch",
@@ -36,7 +39,6 @@
     "gpt_provider": "codex",
     "gpt_model": null,
     "cli_timeout": 75,
-    "poll_interval": 5,
-    "worktree_root": "../work-assistant-inbound-worktrees"
+    "poll_interval": 5
   }
 }

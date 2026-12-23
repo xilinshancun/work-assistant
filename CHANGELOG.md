@@ -28,11 +28,16 @@ workflow can publish; normal test CI never uploads to a registry.
   `sandbox-exec`. Only the owner can ask by direct message.
 - Set `group_scope=all` to answer mentions in every group the bot joins.
   If guests are enabled, members and bots in all those groups can ask.
-- Set `group_history_dir` to save each verified group reply and its question
-  in a private file, including guest exchanges.
+- Save accepted group exchanges and owner DMs as private daily Markdown
+  records and a topic index, including unresolved delivery. Preview migration
+  with `inbound ledger rebuild` and apply it with `--apply`. Change
+  `group_history_dir` in the same restart as this upgrade.
+- Use one Paseo workspace per day with owner deep tasks in separate task
+  folders. Existing agents keep their original worktrees. Set `inbound.host`
+  to `none` for the local ledger without a deep-task host.
 - Route the owner's group mentions straight to Paseo with `group_routing=direct`.
-- Collect the owner's group tasks in one Paseo project with `paseo_project_id`
-  and label the workspaces with `group_names`.
+- Group daily workspaces in a Paseo project with `paseo_project_id`
+  and label conversations with `group_names`.
 - Allow additional trusted Paseo provider aliases with `gpt_provider_aliases`.
 - Stop and clean up an identified guest run with `inbound resolve --guest`
   without sending another reply.

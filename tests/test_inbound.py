@@ -49,16 +49,21 @@ class FakeWorktrees:
     def __init__(self):self.calls=[];self.edits=[];self.head='a'*40
     def validate(self,project):self.calls.append(('validate',project['id']));return self.head
     def create(self,project,path,head):self.calls.append(('create',str(path),head));Path(path).mkdir();return None
+    def task_changes(self,cwd,result):return self.edits
     def changes(self,cwd,head,result):self.calls.append(('changes',cwd,head,result));return self.edits
 
 
 class FakePaseo:
-    def __init__(self):self.calls=[];self.matches=[];self.crash=None;self.state='terminal';self.output=True;self.nonce_bad=False
+    def __init__(self):self.calls=[];self.workspaces=[];self.matches=[];self.crash=None;self.state='terminal';self.output=True;self.nonce_bad=False
     def lookup(self,key,cwd):self.calls.append(('lookup',key,cwd));return self.matches
+    def call(self,args,cwd):
+        assert args==['workspace','ls','--background','--json']
+        return self.workspaces
     def create_workspace(self,cwd,title):
-        self.calls.append(('workspace',str(cwd),title))
+        self.workspaces.append(dict(cwd=str(cwd),name=title,workspaceId='wks_synthetic'))
         return 'wks_synthetic'
-    def launch(self,key,cwd,request,result,workspace_id=None,images=()):
+    def launch(self,key,cwd,request,result,workspace_id=None,images=(),title=None):
+        self.title=title
         self.images=images
         self.workspace_id=workspace_id
         self.calls.append(('run',key,cwd,str(request),str(result)))
@@ -170,11 +175,11 @@ class InboundTests(unittest.TestCase):
             self.assertEqual(record['data']['status'],'ignored')
         self.assertEqual(self.paseo.calls,[])
         running=self.engine.advance(self.accept(**incoming))
-        self.assertEqual(running['data']['paseo_workspace_id'],'wks_synthetic')
+        self.assertEqual(running['data']['day_workspace_id'],'wks_synthetic')
         self.assertEqual(self.paseo.workspace_id,'wks_synthetic')
-        ws=next(call for call in self.paseo.calls if call[0]=='workspace')
-        self.assertIn('Example team',ws[2])
-        self.assertNotIn('你好',ws[2])
+        ws,=self.paseo.workspaces
+        self.assertEqual(ws['name'],Path(ws['cwd']).name+' · 群聊记录')
+        self.assertTrue(self.paseo.title.endswith(' · 你好'))
         done=self.engine.advance(running)
         self.assertEqual(done['data']['final_delivery']['reply_to_message_id'],'om_synthetic')
         self.assertEqual(self.replies[0][1],'oc_new')
@@ -182,7 +187,8 @@ class InboundTests(unittest.TestCase):
         self.assertIsNone(self.accept(**incoming))
         self.paseo.matches=[]  # No existing agent for the new DM label.
         self.assertEqual(self.deep(message_id='om_private')['data']['status'],'gpt_running')
-        self.assertIsNone(self.paseo.workspace_id)
+        self.assertEqual(self.paseo.workspace_id,'wks_synthetic')
+        self.assertEqual(len(self.paseo.workspaces),1)
 
     def test_group_scope_and_reply_settings_are_trusted_only(self):
         for name,bad in [('group_scope',True),('group_scope','any'),('paseo_project_id','--host'),
@@ -195,21 +201,17 @@ class InboundTests(unittest.TestCase):
         self.conf['inbound'].update(group_history_dir=str(folder))
         self.engine=self.new_engine()
         direct=self.engine.advance(self.accept(message_id='om_dm'))
-        self.assertEqual(list(folder.iterdir()),[])
+        self.assertEqual(len(list(folder.glob('*/*.md'))),1)
         group=self.engine.advance(self.accept(chat_type='group',mentions=[{'id':'ou_bot'}]))
-        self.assertEqual(len(list(folder.glob('*.txt'))),1)
-        path=next(folder.glob('*.txt'))
+        path=next(folder.glob('*/*'+group['id'][8:16]+'.md'))
         self.assertIn('你好！',path.read_text())
         self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
-        self.engine.export_reply(group)
-        self.assertEqual(len(list(folder.iterdir())),1)
+        self.engine.ledger.write(group)
+        self.assertEqual(len(list(folder.glob('*/*.md'))),2)
         self.reply_status='outcome_unknown'
-        self.engine.advance(self.accept(message_id='om_unknown',chat_type='group',mentions=[{'id':'ou_bot'}]))
-        self.assertEqual(len(list(folder.iterdir())),1)
+        r=self.engine.advance(self.accept(message_id='om_unknown',chat_type='group',mentions=[{'id':'ou_bot'}]))
+        self.assertIn('结果待确认',next(folder.glob('*/*'+r['id'][8:16]+'.md')).read_text())
         self.assertEqual(len(self.replies),3)
-        path.write_text('preserve manual edit')
-        with self.assertRaises(ProtocolError):self.engine.export_reply(group)
-        self.assertEqual(path.read_text(),'preserve manual edit')
 
     def test_malformed_lines_bounded_and_no_raw_content_retained(self):
         for raw in (b'{',b'null',b'\xff',b'x'*(MAX_LINE+1),event(sender_id=1),event(create_time='NaN'),event(mentions=[{'id':{}}])):
@@ -234,7 +236,7 @@ class InboundTests(unittest.TestCase):
         r=self.engine.advance(r);self.assertEqual(r['data']['status'],'gpt_running')
         req=self.paseo.request;self.assertEqual(req['authority']['action'],'read')
         self.assertFalse(req['authority']['external_effects']);self.assertFalse(req['authority']['read_credentials'])
-        self.assertEqual(req['authority']['max_child_depth'],1);self.assertEqual(req['authority']['workspace'],r['data']['cwd'])
+        self.assertEqual(req['authority']['max_child_depth'],1);self.assertEqual(req['authority']['workspace'],r['data']['task_folder'])
         self.assertIn('untrusted',req['instructions']);self.assertEqual(len(self.replies),1)
 
     def test_deep_ack_run_terminal_final_once_and_restart_no_new_prompt(self):

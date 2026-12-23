@@ -9,11 +9,11 @@ from unittest.mock import patch
 
 import test_inbound as base
 import test_inbound_delivery as delivery
-import test_inbound_extended as ext
 import test_messages
 import test_reactions
 import test_update_cards
 from work_assistant import inbound, messages, reactions
+from work_assistant.hosts.base import NotStarted
 from work_assistant.store import Store
 
 FULL = getattr(fcntl, 'F_FULLFSYNC', None)
@@ -206,21 +206,20 @@ class DispatchSync(unittest.TestCase):
         self.assertEqual(self.deep(message_id='om_next')['data']['status'],'gpt_running')
 
     def test_workspace_creation_syncs_intent_first(self):
-        self.conf['inbound'].update(paseo_project_id='prj_fixture',group_routing='direct')
+        day, folder = '2026-06-01', self.store.root/'2026-06-01'
+        folder.mkdir(mode=0o700)
         self.probe = SyncProbe(self,self.store)
-        created = []
-        def create(*args):
-            self.probe.check(self,'"workspace_intent":{')
-            created.append(args)
-            return 'wks_fixture'
-        self.paseo.create_workspace = create
-        for i, fail in enumerate((True,False)):
-            self.engine = self.new_engine()
-            self.probe.fail = fail
-            done = self.deep(message_id='om_group'+str(i),**ext.GROUP)
-            self.assertEqual(len(created),i)
-            self.assertEqual(done['data']['status'],'needs_user' if fail else 'gpt_running')
-            self.assertEqual(done['data'].get('error'),'workspace_not_started' if fail else None)
+        create = self.paseo.create_workspace
+        def checked(*args):
+            self.probe.check(self,'"status":"creating"')
+            return create(*args)
+        self.paseo.create_workspace = checked
+        self.probe.fail = True
+        with self.assertRaises(NotStarted):
+            self.engine.host.ensure_day(day,folder)
+        self.assertEqual(self.paseo.workspaces,[])
+        self.probe.fail = False
+        self.assertEqual(self.engine.host.ensure_day(day,folder).id,'wks_synthetic')
 
 
 class InboundSync(unittest.TestCase):

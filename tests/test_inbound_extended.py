@@ -663,7 +663,7 @@ class InboundExtended(unittest.TestCase):
             self.assertIn(part, final)
         for part in ('@', 'https://', 'token=fixture'):
             self.assertNotIn(part, final)
-        self.assertIn('guest_user', next(history.iterdir()).read_text())
+        self.assertIn('群成员', next(history.glob('*/*.md')).read_text())
         self.assertFalse(self.ds.calls or self.paseo.calls)
 
     def test_guest_queue_creation_time_owner_slot_and_error(self):

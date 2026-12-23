@@ -325,7 +325,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(r['data']['status'],'final_failed')
         self.assertEqual(self.http.posts(),[])
         self.assertEqual(self.attempts,[self.attempts[0]]*4)
-        self.assertIn('回复未发出', next(self.history.iterdir()).read_text())
+        self.assertIn('回复未发出', next(self.history.glob('*/*.md')).read_text())
 
     def test_ambiguous_post_after_preflight_retry_never_replayed(self):
         self.http.source_failures = 1
@@ -391,7 +391,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(len(self.http.posts()),1)
         self.assertIn('群里的回复未发出，请直接回复对方',self.attempts[-1][2].decode())
         self.assertEqual(r['data']['escalation_receipt']['verification_status'],'verified')
-        self.assertIn('已私信',next(self.history.iterdir()).read_text())
+        self.assertIn('已私信',next(self.history.glob('*/*.md')).read_text())
 
     def test_killed_last_patch_preflight_releases_fallback(self):
         r = self.start(bot=False)

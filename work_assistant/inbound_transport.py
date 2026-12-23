@@ -4,7 +4,7 @@ import signal
 import subprocess
 import threading
 import time
-from .inbound_paseo import ProtocolError
+from .hosts.base import ProtocolError
 from .process import subprocess_environment
 
 EVENT = 'im.message.receive_v1'

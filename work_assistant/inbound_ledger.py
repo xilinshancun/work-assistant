@@ -1,0 +1,203 @@
+"""Private, host-independent projections of accepted inbound exchanges."""
+from datetime import date, datetime
+import fcntl
+import os
+from pathlib import Path
+import re
+
+from . import inbound_escalation as escalation
+from .hosts.base import ProtocolError, private_write
+from .inbound_transport import MAX_LINE
+from .message_cards import parse_card
+from .util import digest, dumps, strict_json
+
+
+def clean(text):
+    text = re.sub(r'<at\b[^>]*>.*?</at>', '', text, flags=re.I | re.S)
+    return re.sub(r'(?<![A-Za-z0-9])(?:ou|oc|omt?|on)_[a-zA-Z0-9_-]+', '[已隐藏]', text)
+
+
+def short(text, limit=28):
+    return ' '.join(re.sub(r'[^\w +？?!，。.-]', ' ', clean(text)).split())[:limit]
+
+
+def delivery(data):
+    """Map journal state, including unresolved and proven-unsent outcomes, in one place."""
+    status = data.get('group_delivery_result') or data['status']
+    if status == 'final_failed':
+        return '未完成', '## 回复（回复未发出）'
+    if status == 'final_unknown':
+        return '结果待确认', '## 回复'
+    receipt = data.get('final_receipt') or data.get('notice_receipt') or {}
+    if receipt.get('status') == 'completed' and receipt.get('verification_status') == 'verified':
+        return '已回复', '## 回复'
+    if status in ('needs_user', 'resolved_absent', 'completed'):
+        return '未完成', '## 回复'
+    return '处理中', '## 回复'
+
+
+def private_dir(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.resolve() != path or not path.is_dir() or path.stat().st_mode & 0o077:
+        raise ProtocolError('ledger directory must be private and local')
+
+
+def atomic(path, body):
+    private_write(path, body.encode('utf-8'), replace=True)
+
+
+class Ledger:
+    def __init__(self, engine):
+        self.engine = engine
+        self.root = Path(engine.settings.get('group_history_dir', engine.store.root / 'inbound-history'))
+
+    def accepts(self, data):
+        return (data.get('app_id') == self.engine.settings['expected_app_id']
+                and data.get('accepted_at') is not None and data['status'] != 'ignored'
+                and (data['event']['chat_type'] == 'group' or data.get('sender_class', 'owner') == 'owner'))
+
+    def describe(self, event):
+        local = self.engine.event_time(event)
+        dm = event['chat_type'] == 'p2p'
+        group = '私聊' if dm else short(self.engine._group_title(event).partition(' · ')[2], 24) or '群聊'
+        kind = '私聊' if dm else '话题' if event.get('thread_id') else '群聊'
+        return dict(local=local.isoformat(), group=group, kind=kind)
+
+    def info(self, record):
+        data = record['data']
+        try:
+            question = self.engine._text(record)
+        except (KeyError, OSError, ValueError):
+            question = ''
+        return dict(data.get('ledger') or self.describe(data['event']), title=short(question) or '消息')
+
+    def folder(self, info):
+        day = datetime.fromisoformat(info['local']).date().isoformat()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.root.resolve() != self.root:
+            raise ProtocolError('ledger root moved')
+        folder = self.root / day
+        private_dir(folder)
+        return folder
+
+    def _answer(self, record):
+        data = record['data']
+        field = 'notice' if data.get('notice_text_hash') else 'final'
+        expected = data.get(field + '_text_hash')
+        if not expected:
+            return ''
+        card = field == 'notice' or data.get('final_msg_type') == 'interactive'
+        path = self.engine.store.root / 'inbound' / record['id'] / (field + ('.json' if card else '.txt'))
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_LINE:
+            raise ProtocolError('invalid final artifact')
+        raw = path.read_bytes()
+        if digest(raw) != expected:
+            raise ProtocolError('changed final artifact')
+        text = raw.decode()
+        if card:
+            return next(e['text']['content'] for e in parse_card(text)['elements']
+                        if e['tag'] == 'div' and e['text']['tag'] == 'plain_text')
+        if data.get('bot_body_range'):
+            start, end = data['bot_body_range']
+            return text[start:end]
+        return text
+
+    def render(self, record, info):
+        data = record['data']
+        event = data['event']
+        local = datetime.fromisoformat(info['local'])
+        group, kind, title = info['group'], info['kind'], info['title']
+        place = group if kind == '私聊' else group + ' · ' + kind
+        asker = {'owner':'本人', 'guest_user':'群成员', 'guest_bot':'机器人'}[data.get('sender_class', 'owner')]
+        status, heading = delivery(data)
+        topic = event.get('thread_id') or event.get('root_id') or event['message_id']
+        filename = f"{local:%H-%M-%S} · {group} · {kind} · {title} · {record['id'][8:16]}.md"
+        row = dict(id=record['id'], file=filename, time=local.strftime('%H:%M:%S'), place=place,
+                   topic_key=digest(topic), asker_class=asker, status=status, title=title,
+                   deep_task=None, escalation=None)
+        header = f'# {local:%Y-%m-%d %H:%M:%S} · {place} · {asker} · {status}'
+        if data.get('final_truncated'):
+            header += ' · 已截断'
+        body = [header]
+        try:
+            question = self.engine._text(record) if data.get('source_artifact') else '（没有可显示的原文）'
+            context = self.engine.context_block(record)
+            answer = self._answer(record)
+            body.extend(['## 提问', question or '（图片）'])
+            if context:
+                lines = context.splitlines()[1:-1]
+                quote = '\n'.join(lines).replace('reply_to ', '引用：').replace('root_id ', '话题原文：')
+                body.append('\n'.join('> ' + line for line in quote.splitlines()))
+            body.extend([heading, answer or '（暂无回复）'])
+        except (KeyError, ValueError, OSError, StopIteration):
+            body.append('原始文件缺失或校验失败，仅保留记录摘要。')
+        if data.get('escalation'):
+            section = clean(escalation.history(data, escalation.owner_label(self.engine.settings)).strip())
+            row['escalation'] = section.splitlines()[-1]
+            body.append('## ' + section)
+        if data.get('agent_id'):
+            task = dict(id=clean(data['agent_id']), title=clean(data.get('task_title', title)))
+            row['deep_task'] = task
+            body.extend(['## 深度任务', task['title'] + ' · ' + task['id']])
+        return row, clean('\n\n'.join(body)) + '\n'
+
+    def write(self, record):
+        info = self.info(record)
+        folder = self.folder(info)
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # Ingest and delivery use separate connections and may update the same day.
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            index = folder / 'index.json'
+            if index.is_symlink() or (index.exists() and not index.is_file()):
+                raise ProtocolError('invalid ledger index')
+            rows = strict_json(index.read_text(encoding='utf-8')) if index.exists() else []
+            row, body = self.render(record, info)
+            others = [r for r in rows if r['id'] != row['id']]
+            if any(r['file'] == row['file'] for r in others):
+                raise ProtocolError('ledger filename collision')
+            atomic(folder / row['file'], body)
+            self._index(folder, others + [row])
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _index(folder, rows):
+        rows.sort(key=lambda row: (row['time'], row['id']), reverse=True)
+        atomic(folder / 'index.json', dumps(rows) + '\n')
+
+    def rebuild(self, day=None, apply=False):
+        if day is not None and date.fromisoformat(day).isoformat() != day:
+            raise ValueError('expected YYYY-MM-DD')
+        groups = {}
+        for record in self.engine.records():
+            if not self.accepts(record['data']):
+                continue
+            info = self.info(record)
+            key = info['local'][:10]
+            if day is None or key == day:
+                groups.setdefault(key, []).append((record, info))
+        # Match only names produced by the old export, never arbitrary user notes.
+        old = [p for p in self.root.glob('*.txt') if not p.is_symlink() and p.is_file()
+               and re.fullmatch(r'\d{4}-\d\d-\d\d \d\d-\d\d-\d\d · .* · [a-f0-9]{8}\.txt', p.name)
+               and (not day or p.name.startswith(day + ' '))]
+        if apply:
+            for records in groups.values():
+                rows = []
+                for record, info in records:
+                    folder = self.folder(info)
+                    row, body = self.render(record, info)
+                    if any(r['file'] == row['file'] for r in rows):
+                        raise ProtocolError('ledger filename collision')
+                    atomic(folder / row['file'], body)
+                    rows.append(row)
+                self._index(folder, rows)
+            for path in old:
+                legacy = self.root / '_legacy'
+                private_dir(legacy)
+                dest = legacy / path.name
+                # A same-name backup must never be replaced.
+                if dest.exists() or dest.is_symlink():
+                    raise ProtocolError('legacy backup exists')
+                path.rename(dest)
+        return dict(applied=apply, days={d:len(v) for d,v in groups.items()}, legacy=len(old))

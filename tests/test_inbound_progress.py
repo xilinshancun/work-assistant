@@ -377,10 +377,10 @@ class Presentation(unittest.TestCase):
             self.assertEqual(done['data']['final_text_hash'],digest(raw.encode()))
             self.assertEqual(done['data'].get('final_truncated',False),i>0)
             self.assertEqual('提示 · 部分图片未能读取 · 内容较长，已截断' in raw,i>0)
-            exported = next(history.glob('*'+r['id'][8:16]+'.txt')).read_text()
+            exported = next(history.glob('*/*'+r['id'][8:16]+'.md')).read_text()
             self.assertNotIn('<at',exported)
             self.assertEqual('已截断' in exported,i>0)
-            self.assertTrue(exported.endswith('工作助理\n'+expected+'\n'))
+            self.assertTrue(exported.endswith('## 回复\n\n'+expected+'\n'))
 
     def test_deep_answer_limit_including_surrogate_pairs(self):
         r = self.engine.advance(self.accept(**ext.GROUP))
@@ -563,11 +563,11 @@ class Presentation(unittest.TestCase):
                 self.assertTrue(self.engine._group_title(r['data']['event']).startswith(expected))
         r = self.engine.advance(r)
         self.assertIn('2026-12-24 01:30',self.paseo.request['message_info'])
-        self.assertTrue(r['data']['workspace_intent']['title'].startswith(expected))
+        self.assertEqual(Path(r['data']['cwd']).name,r['data']['ledger']['local'][:10])
         self.engine.advance(r)
-        path = next(history.iterdir())
-        self.assertTrue(path.name.startswith(expected))
-        self.assertTrue(path.read_text().startswith(expected))
+        path = next(history.glob('*/*.md'))
+        self.assertEqual(path.parent,Path(r['data']['cwd']))
+        self.assertIn(r['data']['ledger']['local'][11:19],path.read_text())
 
     def test_overdue_unsent_render_is_not_posted_on_restart(self):
         for i, legacy in enumerate((True,False)):

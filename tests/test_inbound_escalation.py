@@ -604,7 +604,7 @@ class Forwarding(unittest.TestCase):
             self.engine.sender=sender
             r=self.engine.final(self.question(i),ANSWER)
             self.assertEqual(r['data']['status'],'completed')
-            path=next(history.glob('*'+r['id'][8:16]+'.txt'))
+            path=next(history.glob('*/*'+r['id'][8:16]+'.md'))
             exported=path.read_text()
             self.assertIn('待负责人确认\n1. 审批日期\n2. 指定人选\n'+label,exported)
             self.assertNotIn('<at',exported)
@@ -700,10 +700,10 @@ class Forwarding(unittest.TestCase):
         self.assertEqual(self.replies[0][2],'<at user_id="ou_guest1"></at> 正文\n\n以下几项已转给 '
                          '<at user_id="ou_owner"></at> 确认：\n1. 审批日期\n2. 指定人选')
         self.assertIn('已在原话题回复并提到了对方和你。',self.replies[1][2])
-        exported=next(history.iterdir()).read_text()
+        exported=next(history.glob('*/*.md')).read_text()
         self.assertNotIn('<at',exported)
         self.assertEqual(exported.count('审批日期'),1)
-        self.assertIn('工作助理\n正文\n',exported)
+        self.assertIn('## 回复\n\n正文\n',exported)
         self.assertIn('已私信',exported)
 
     def test_bot_text_cut_preserves_tail_and_frozen_replay_after_restart(self):

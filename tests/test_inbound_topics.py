@@ -129,8 +129,9 @@ class Topics(unittest.TestCase):
             self.assertEqual(receipt['observed_thread_id'],event['thread_id'])
             self.assertEqual(receipt['reply_source']['message_id'],'om_synthetic')
         if not uncertain:
-            header = next(self.history.iterdir()).read_text().splitlines()[0]
-            self.assertIn('话题 23456789', header)
+            header = next(self.history.glob('*/*.md')).read_text().splitlines()[0]
+            self.assertIn('话题', header)
+            self.assertNotIn('23456789', header)
 
     def test_owner_topic_patch_flow(self):
         self.flow(TOPIC,'patch')
