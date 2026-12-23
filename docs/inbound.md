@@ -309,7 +309,10 @@ A projection failure records `history_error` without resending the reply.
 this deployment. Older hashes included the directory. Resolve older in-flight
 work under its original settings first. With the listener stopped, preview
 the rebuild and check the counts before applying it: `days` for records per
-day, `legacy` for exports to archive and `kept` for exports to leave in place.
+day, `legacy` for exports to archive, `legacy_source_missing` for exports to
+archive whose original question or answer file is gone, and `kept` for exports
+to leave in place. The exports under `legacy_source_missing` may hold the only
+copy of that text, so keep `_legacy/`.
 If you use the Paseo plugin, reload it before restarting the listener. The
 earlier plugin cannot open a day that contains 未答出.
 
@@ -432,7 +435,29 @@ from the settings hash, so changing it lets pending work continue and
 leaves frozen replies intact.
 
 **Upgrade and rollback.** Let in-flight records finish or resolve them
-before switching versions. Add `timezone` in the same restart that deploys
+before switching versions. This is required before rolling back from a version
+with daily records to one without them. The older version cannot continue the
+newer version's records. An answer left in `finalizing` may never be sent, and
+the older listener reports an error for it on every loop. To check:
+
+1. Ask people to hold new questions. Leave the listener running so it can finish.
+2. Run `python3 -m work_assistant.inbound status --config config.local.json`
+   until the top-level `in_flight` is 0. Each event also has its own `in_flight`.
+3. If an event stays in flight, stop the listener and use the table of held
+   slots below, or `inbound resolve KEY --guest` for a guest run. Then start
+   the listener and repeat step 2.
+4. Stop the listener. Run `status` again, because a question may have arrived in
+   between. If `in_flight` is not 0, start the listener and return to step 2.
+   Otherwise switch versions.
+
+The version with daily records refuses to start when the history directory is
+`guest_read_root` or lies inside it, because guests could then read private
+conversations. The command prints `"error_type":"ValueError"` without a reason.
+The default `<state_dir>/inbound-history` is checked too. Before upgrading, set
+`group_history_dir` to an absolute path outside `guest_read_root` and move the
+old exports there, or choose a narrower `guest_read_root`.
+
+Add `timezone` in the same restart that deploys
 support for it. Before rolling back to `13fe2ae` or earlier, remove
 `owner_escalation` and `owner_escalation_max_per_hour`. For `2960f08` or
 earlier, also remove `timezone`.

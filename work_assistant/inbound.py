@@ -32,6 +32,8 @@ from .util import digest, dumps, now, outbound_guard, strict_json
 
 KIND='inbound_event'
 ACTIVE={'escalating','preparing_workspace','gpt_dispatching','gpt_running','outcome_unknown'}
+RUNNING={'notice_pending','received','triaging','quick_answer','escalating','preparing_workspace',
+         'gpt_dispatching','gpt_running','outcome_unknown','finalizing','gpt_done','guest_queued','guest_running'}
 RESULT='.wa-inbound-result.json'
 MAX_QUERY_FAILURES=10
 LAUNCH_SETTLE_S=600  # A successful label lookup after this treats a missing launch as absent.
@@ -1493,7 +1495,7 @@ def run(conf,store,consumer_factory=Consumer,engine_factory=Engine,client=None):
                         except (OSError,ValueError):
                             continue  # Keep the flag and the slot until cleanup succeeds.
                         state=record['data']['status']
-                    if state not in {'notice_pending','received','triaging','quick_answer','escalating','preparing_workspace','gpt_dispatching','gpt_running','outcome_unknown','finalizing','gpt_done','guest_queued','guest_running'}:continue
+                    if state not in RUNNING:continue
                     if state in {'gpt_running','outcome_unknown','gpt_dispatching','guest_queued','guest_running'}:
                         if time.monotonic()<next_poll:continue
                         polled=True
@@ -1509,6 +1511,10 @@ def run(conf,store,consumer_factory=Consumer,engine_factory=Engine,client=None):
             diagnostic('consumer_exit_no_restart')
             return {'status':'consumer_exited','ready':True,'automatic_restart':False,'returncode':consumer.proc.returncode,'reader_failure':consumer.failure}
         finally:consumer.close()
+
+
+def in_flight(data):
+    return data['status'] in RUNNING or bool(data.get('gpt_unresolved') or data.get('guest_cleanup_pending'))
 
 
 def main(argv=None):
@@ -1531,7 +1537,10 @@ def main(argv=None):
         conf=load(args.config);store=Store(conf['state_dir'])
         with termination_guard():
             if args.command=='run':result=run(conf,store)
-            elif args.command=='status':result={'events':[{'key':r['id'],'status':r['data']['status'],'reason':r['data'].get('reason')} for r in store.records(KIND)]}
+            elif args.command=='status':
+                events=[{'key':r['id'],'status':r['data']['status'],'reason':r['data'].get('reason'),'in_flight':in_flight(r['data'])}
+                        for r in store.records(KIND)]
+                result={'events':events,'in_flight':sum(e['in_flight'] for e in events)}
             else:
                 engine=Engine(store,conf)
                 with store.inspection_lock(['inbound:'+engine.settings['expected_app_id']]):

@@ -417,6 +417,22 @@ class LedgerTests(unittest.TestCase):
     def test_backoff_covers_an_interrupted_workspace_creation(self):
         self.assertGreater(sum(inbound.DISPATCH_BACKOFF), host_module.CREATE_SETTLE_S)
 
+    def test_status_reports_everything_a_rollback_must_wait_for(self):
+        expected = {}
+        for i, (changes, in_flight) in enumerate([
+                (dict(status='completed'),False), (dict(status='needs_user'),False), (dict(status='final_unknown'),False),
+                (dict(status='finalizing'),True), (dict(status='escalating'),True), (dict(status='guest_running'),True),
+                (dict(status='needs_user',gpt_unresolved=True),True), (dict(status='completed',guest_cleanup_pending=True),True)]):
+            r = self.engine.save(self.accept(message_id='om_status'+str(i)), **changes)
+            expected[r['id']] = in_flight
+        config = self.root/'test.json'
+        config.write_text(dumps(dict(self.conf, state_dir=str(self.store.root))))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(inbound.main(['status','--config',str(config)]), 0)
+        value = json.loads(output.getvalue())
+        self.assertEqual({e['key']:e['in_flight'] for e in value['events']}, expected)
+        self.assertEqual(value['in_flight'], 5)
+
 
 class AdapterTests(unittest.TestCase):
     def setUp(self):
