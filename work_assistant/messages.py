@@ -323,20 +323,27 @@ AUTH_NOT_SENT = "authentication_failed_before_send; no message request started"
 SOURCE_NOT_SENT = "reply_source_preflight_failed; no reply request started"
 
 
-def send_preflight_failed(data):
-    """Only these two failures precede the durable sending state."""
+def send_preflight_failed(data, *, inbound=False):
+    """Check a row under its request lock. Never recover a write intent."""
+    if (data.get("operation", "send") != "send" or data.get("verification_status") != "not_sent"
+            or data.get("send_acknowledged") is not False or data.get("message_id") is not None
+            or data.get("pending") is not None or data.get("resolution") or data.get("update_parent")):
+        return False
+    if inbound and data.get("status") == "preparing":
+        return data.get("error") is None
+    if data.get("status") != "failed":
+        return False
+    if inbound and data.get("error") == "interrupted_before_send; no message request started":
+        return True  # _recover observed preparing under the same request lock.
     reply = bool(data.get("reply_to_message_id"))
-    return (data.get("operation", "send") == "send" and data.get("status") == "failed"
-            and data.get("verification_status") == "not_sent" and data.get("send_acknowledged") is False
-            and data.get("message_id") is None and data.get("pending") is None
-            and not data.get("resolution") and not data.get("update_parent")
-            and (data.get("error") == AUTH_NOT_SENT or (reply and data.get("error") == SOURCE_NOT_SENT))
+    return ((data.get("error") == AUTH_NOT_SENT or (reply and data.get("error") == SOURCE_NOT_SENT))
             and (reply or data.get("expected_sender_app_id") is None))
 
 
 def send(store, settings, request_id, receive_id_type, receive_id, text_file, confirm=False,
          transport=http, base=BASE, process=None, card_file=None, identity="bot",
-         reply_to_message_id=None, reply_in_thread=False, retry_preflight=False, reason=None, expected_thread_id=None):
+         reply_to_message_id=None, reply_in_thread=False, retry_preflight=False, reason=None, expected_thread_id=None,
+         *, inbound_retry_hash=None):
     """One explicit user request. Reentry never performs a second POST."""
     _settings(settings)
     owner = _identity(settings, identity)
@@ -378,6 +385,13 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
     ident = _action_id(request_id)
     target_hash = digest(["reply", receive_id, reply_to_message_id, reply_in_thread]) if reply_to_message_id else digest([receive_id_type, receive_id])
     text_hash = digest(raw)
+    # The public retry-preflight command still requires an existing failed row.
+    # Only a frozen inbound delivery can also resume an interrupted first send.
+    inbound = inbound_retry_hash is not None
+    if inbound and (not confirm or not retry_preflight or identity != "bot"
+                    or inbound_retry_hash != text_hash
+                    or not re.fullmatch(r"inbound:inbound_[a-f0-9]{32}:(final|final-reply|escalation)", request_id)):
+        raise MessageError("invalid frozen inbound retry")
     resource = "message:" + digest(request_id)
     payload_resource = "message-payload:" + digest([target_hash, text_hash])
     with store.inspection_lock([resource, payload_resource]):
@@ -392,11 +406,11 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
                        or (identity == "user" and record["data"].get("expected_sender_user_open_id") != owner)):
             raise MessageError("request-id already belongs to different target/content; do not replace it")
         retrying = retry_preflight and record and record["data"]["status"] != "completed"
-        if retry_preflight and not record:
+        if retry_preflight and not record and not inbound:
             raise MessageError("retry-preflight requires the original failed action")
         if retrying:
             data = record["data"]
-            if (not send_preflight_failed(data)
+            if (not send_preflight_failed(data, inbound=inbound)
                     or data.get("uuid") != str(uuid.uuid5(uuid.NAMESPACE_URL, "wa.outgoing-message:" + request_id))
                     or data.get("receive_id") != receive_id or data.get("receive_id_type") != receive_id_type):
                 raise MessageError("retry-preflight requires an unchanged send that failed before POST")
@@ -470,7 +484,11 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise
                 return _receipt(record)
+        # _save commits before returning. Keep the request lock through POST
+        # so that a missing/preparing row under that lock proves no POST ran.
         record = _save(store, record, status="sending", verification_status="unresolved")
+        if store.db.in_transaction or record["data"]["status"] != "sending":
+            raise MessageError("send intent was not committed")
         try:
             body = {"receive_id": receive_id, "msg_type": msg_type, "content": dumps(card if card is not None else {"text": text}),
                     "uuid": record["data"]["uuid"]}

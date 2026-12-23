@@ -136,8 +136,9 @@ the source group.
 - The listener parses one decision block from guest runs started with
   `guest_prompt_version` 2 or later. It keeps any text after the block in
   the answer. Malformed markers or a fully hidden list disable forwarding.
-  Older runs keep their original text. The listener displays up to five
-  items as plain text. Treat them as model suggestions.
+  Older runs keep their original text. The listener displays the first
+  five distinct items as plain text and reports how many more it omitted.
+  Treat the items as model suggestions.
   They cannot select recipients, authorize work or launch a task. The
   guest keeps read-only access.
 
@@ -636,11 +637,15 @@ answer is uncertain, it tries once to mark the card “结果待确认”. Neith
 update can resend the answer.
 
 Separate group replies (including bot text) and owner decision DMs also
-use the 2, 5 and 10 second delays. They retry only when the original
-journal entry proves authentication or the reply-source check failed
-before POST. The request ID, target and bytes stay fixed. Exhaustion
-leaves the group event at `final_failed`. An unknown POST is never retried.
-Progress ticks receive no retries.
+use the 2, 5 and 10 second delays. Before each attempt the listener locks
+the request and checks the shared journal. It can resume a send if the
+entry is absent, still `preparing`, or records an interruption or a known
+preflight failure before POST. The request ID, target and bytes stay fixed.
+The sender commits `sending` before POST. From that point on, an uncertain
+send stays unknown and the listener never repeats it. If the lock or
+journal remains unavailable, the listener also leaves the result unknown.
+Three unsuccessful retries of a proven unsent group reply leave the event
+at `final_failed`. Progress ticks receive no retries.
 
 The bot's read-only CLI authentication checks (`config show` and
 `GET /bot/v3/info`) each allow two retries after 1 and 3 seconds, subject

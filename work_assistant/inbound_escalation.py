@@ -16,20 +16,38 @@ OWNER_ID = re.compile(r'ou_[A-Za-z0-9_-]{1,197}')
 REASONS = {'disabled': '已关闭', 'capped': '已达每小时上限', 'invalid_owner': '负责人账号无效', 'sender_capped': '已达个人上限'}
 
 
-def sensitive_token(token):
-    if ('\\' in token or '://' in token or re.search(r'(?i)www\.|https?:',token)
-            or re.match(r'(?i)^(?:[a-z]|mailto|ftp|file|data|tel):',token)):
-        return True
-    if '/' not in token:
-        return False
-    return (token.startswith(('/', './', '../', '~/'))
-            or re.search(r'\.[a-zA-Z0-9_-]+', token.rsplit('/',1)[-1]) is not None)
+# Match the path span, not the surrounding Chinese sentence or its punctuation.
+# Slash-separated names need a file extension. Numeric suffixes are often versions.
+PATH = re.compile(
+    r'(?<![a-zA-Z0-9_./~\\-])'
+    r'(?:/(?:Users|home)/[\w.<>-]+/[a-zA-Z0-9_.$+%~<>/\\=-]*'
+    r'|(?:[a-zA-Z]:[\\/]|(?:~|\.\.?)?/|\\)[a-zA-Z0-9_.$+%~<>/\\=-]+'
+    r'|[a-zA-Z0-9_.$+%~-]+(?:[\\/][a-zA-Z0-9_.$+%~-]+)+)')
+PRIVATE_ID = re.compile(r'(?<![a-zA-Z0-9_])(?:inbound_[a-fA-F0-9]+|o[cum]_[a-zA-Z0-9_-]+)')
+KEY_VALUE = re.compile(r"""(?i)(?<![a-z0-9_])(?:ak|sk)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,，。；;、）)]+)""")
+URL = re.compile(r'(?i)://|www\.|https?:|^(?:mailto|ftp|file|data|tel):')
+
+
+def mask_path(match):
+    raw = match.group()
+    path = raw.rstrip('.')
+    extension = re.search(r'\.[a-zA-Z][a-zA-Z0-9_-]*$',path.rsplit('/',1)[-1])
+    # A single word after Chinese text can be a second label, as in 文档/API.
+    if (path.startswith('/') and '/' not in path[1:] and not extension and match.start()
+            and re.match(r'[\u3400-\u9fff\uf900-\ufaff]',match.string[match.start()-1])):
+        return raw
+    if ('\\' in path or path.startswith(('/', './', '../', '~/')) or re.match(r'^[a-zA-Z]:/',path)
+            or extension):
+        return HIDDEN + raw[len(path):]
+    return raw
 
 
 def clean(value):
-    """Keep ordinary slashes and dotted names while hiding links and paths."""
+    """Keep ordinary slashes and dotted names while hiding links, identifiers and paths."""
     value = value.replace(OPEN, '').replace(CLOSE, '')
-    value = ' '.join(HIDDEN if sensitive_token(part) else part for part in answer_text(value).split())
+    value = KEY_VALUE.sub(HIDDEN,value)
+    value = ' '.join(HIDDEN if URL.search(part) else PATH.sub(mask_path,part) for part in value.split())
+    value = answer_text(PRIVATE_ID.sub(HIDDEN,value))
     try:
         outbound_guard(value)
         value.encode('utf-8')
@@ -43,7 +61,12 @@ def shorten(text, limit):
 
 
 def parse(text):
-    """Accept one delimited block. Never forward a malformed marker sequence."""
+    """Return the bounded body, items and parsing reason."""
+    return parse_with_count(text)[:3]
+
+
+def parse_with_count(text):
+    """Count distinct items beyond the display limit without storing their contents."""
     lines = text.splitlines()
     markers = []
     body_lines = []
@@ -58,28 +81,32 @@ def parse(text):
             line = stripped[len(CLOSE):].lstrip()
         body_lines.append((i, line.replace(OPEN, '').replace(CLOSE, '')))
     if not markers:
-        return text.replace(OPEN, '').replace(CLOSE, ''), [], False
+        return text.replace(OPEN, '').replace(CLOSE, ''), [], False, 0
     if (len(markers) != 2 or lines[markers[0]].strip() != OPEN
             or not lines[markers[1]].strip().startswith(CLOSE)):
-        return '\n'.join(line for _,line in body_lines).strip(), [], 'malformed_marker'
+        return '\n'.join(line for _,line in body_lines).strip(), [], 'malformed_marker', 0
     start,end = markers
     body = '\n'.join(line for i,line in body_lines if i < start or i >= end).rstrip()
     items, seen = [], set()
     has_visible_text = False
+    omitted = 0
     for line in lines[start+1:end]:
         raw = ' '.join(LIST_MARK.sub('',line.lstrip(),count=1).split())
         if not raw or raw in seen:
             continue
         seen.add(raw)
+        if len(items) == 5:
+            omitted += 1
+            continue
         item = clean(raw)
         if item:
             has_visible_text |= any(word != HIDDEN for word in item.split())
             items.append(shorten(item,80))
-            if len(items) == 5:
-                break
     if items and not has_visible_text:
-        return body, [], 'all_hidden'
-    return body, items, False
+        if omitted:
+            body = (body + f'\n前五项待确认内容已隐藏，另有 {omitted} 项未列出。').strip()
+        return body, [], 'all_hidden', omitted
+    return body, items, False, omitted
 
 
 def owner_label(settings):
@@ -112,8 +139,11 @@ def decide(settings, items, records, at, sender):
     return dict(items=items, owner_open_id=owner, forwarded=reason is None, reason=reason)
 
 
-def numbered(items):
-    return '\n'.join(f'{index}. {item}' for index, item in enumerate(items, 1))
+def numbered(decision):
+    lines = [f'{index}. {item}' for index, item in enumerate(decision['items'], 1)]
+    if decision.get('omitted'):
+        lines.append(f"另有 {decision['omitted']} 项未列出。")
+    return '\n'.join(lines)
 
 
 def plain(text):
@@ -129,7 +159,7 @@ def group_tail(decision, label):
     if decision['forwarded']:
         tail.append(mention(decision['owner_open_id']))
     verb = '已转给' if decision['forwarded'] else '需要'
-    tail.append(plain(join_label('以下几项'+verb,label,'确认：\n') + numbered(decision['items'])))
+    tail.append(plain(join_label('以下几项'+verb,label,'确认：\n') + numbered(decision)))
     return tail
 
 
@@ -142,7 +172,7 @@ def text_tail(decision, label):
         heading = '以下几项已转给 ' + text_mention(decision['owner_open_id']) + ' 确认：'
     else:
         heading = join_label('以下几项需要',label,'确认：')
-    return '\n\n' + heading + '\n' + numbered(decision['items'])
+    return '\n\n' + heading + '\n' + numbered(decision)
 
 
 def related(event, outgoing):
@@ -169,7 +199,7 @@ def related(event, outgoing):
     return prefixes.pop() if len(prefixes) == 1 else None
 
 
-def dm_card(event, note, question, items, prefix, variant, mention_back=None):
+def dm_card(event, note, question, decision, prefix, variant, mention_back=None):
     asker = '机器人' if event['sender_class'] == 'guest_bot' else '群成员'
     place = '原话题' if event.get('thread_id') else '群里'
     if variant == 'failed':
@@ -182,7 +212,7 @@ def dm_card(event, note, question, items, prefix, variant, mention_back=None):
     elements = [
         {'tag':'note', 'elements':[{'tag':'plain_text', 'content':note}]}, {'tag':'hr'},
         plain('提问方：' + asker), plain('原话：' + shorten(clean(question),300)),
-        plain('待你确认：\n' + numbered(items)), plain(status),
+        plain('待你确认：\n' + numbered(decision)), plain(status),
     ]
     if prefix:
         elements.append(plain('相关会话：' + prefix))
@@ -206,4 +236,4 @@ def history(data, label):
         state = '私信失败'
     else:
         state = '私信结果未确认'
-    return join_label('\n待',label,'确认\n') + numbered(decision['items']) + '\n' + state + '\n'
+    return join_label('\n待',label,'确认\n') + numbered(decision) + '\n' + state + '\n'

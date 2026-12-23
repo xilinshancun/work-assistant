@@ -42,6 +42,33 @@ class Blocks(unittest.TestCase):
         block='<<待确认>>\ndocs/a.md\ndocs/b.md\ndocs/b.md\n读/写\n<</待确认>>'
         self.assertEqual(esc.parse(block)[1],['[已隐藏]','[已隐藏]','读/写'])
 
+    def test_embedded_paths_keep_surrounding_text(self):
+        cases = [('请确认/Volumes/data/secret目录可否共享','请确认[已隐藏]目录可否共享'),
+                 ('核对/Volumes/data位置','核对[已隐藏]位置'),
+                 ('核对/config.ini设置','核对[已隐藏]设置'),
+                 ('`/opt/app/conf`','`[已隐藏]`'),('（/etc/hosts）','（[已隐藏]）'),
+                 ('请看~/work/a目录','请看[已隐藏]目录'),
+                 ('请核实/Users/<name>/private/a.md。','请核实[已隐藏]。'),
+                 ('请核实/Users/示例/private/a.md。','请核实[已隐藏]。'),
+                 ('请读：docs/a.md，再看../b.txt。','请读：[已隐藏]，再看[已隐藏]。'),
+                 (r'路径C:\demo\file.txt可读','路径[已隐藏]可读')]
+        for raw,expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(esc.clean(raw),expected)
+
+    def test_slashes_in_versions_and_labels_are_ordinary(self):
+        for text in ('v1.0/v2.0','GPT-4.1/GPT-5.2','12.30/12.31','2026/12.30',
+                     'A:方案一','是否从v1.9/v2.0升级','AK/SK','读/写',
+                     '确认文档/API是否一致','确认中文/English两版','审批/AK由谁给'):
+            with self.subTest(text=text):
+                self.assertEqual(esc.clean(text),text)
+
+    def test_private_identifiers_and_key_values_are_masked(self):
+        for marker in ('inbound_'+'a'*32,'oc_fixture','ou_guest1',mid(42),
+                       'AK='+'fixture-01','SK='+'fixture/02+=='):
+            with self.subTest(kind=marker[:2]):
+                self.assertEqual(esc.clean('请核查'+marker+'，再确认。'),'请核查[已隐藏]，再确认。')
+
     def test_list_marks_preserve_numbers_and_emphasis(self):
         for text in ('12.31 前给出密钥','12.31前确认','2.0 是否上线','3.0版本是否发布',
                      '3、5 两项需要审批','-20% 预算','*重要* 是否同意','12/30'):
@@ -232,6 +259,43 @@ class Forwarding(unittest.TestCase):
         self.assertNotIn('ixture',dm['elements'][0]['elements'][0]['content'])
         self.assertIn('已在群里回复并提到了对方和你。',self.replies[1][2])
         self.assertIn('问'*299+'…',self.replies[1][2])
+
+    def test_draft_bot_text_replace_only_before_freeze(self):
+        r=self.question(sender_type='bot')
+        path=self.store.root/'inbound'/r['id']/'final.txt'
+        path.write_text('未冻结的旧草稿')
+        with patch.object(self.engine,'reply',side_effect=KeyboardInterrupt),self.assertRaises(KeyboardInterrupt):
+            self.engine.final(r,'新答复')
+        frozen=self.store.get(r['id'])
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        self.assertIn('新答复',path.read_text())
+        path.write_text('被改写')
+        with self.assertRaises(inbound.ProtocolError):
+            self.new_engine().advance(frozen)
+        self.assertEqual(self.replies,[])
+
+    def test_omitted_item_count_in_card_text_dm_and_history(self):
+        history=self.root/'history'
+        history.mkdir(mode=0o700)
+        self.options['group_history_dir']=str(history)
+        self.engine=self.new_engine()
+        text='正文\n<<待确认>>\n一\n二\n三\n四\n五\n六\n- 六\n七\n<</待确认>>'
+        for i,sender in enumerate(('user','bot')):
+            done=self.engine.final(self.question(i,sender_type=sender),text)
+            decision=done['data']['escalation']
+            self.assertEqual(decision['items'],list('一二三四五'))
+            self.assertEqual(decision.get('omitted'),2)
+            exported=next(history.glob('*'+done['id'][8:16]+'.txt')).read_text()
+            for content in (self.replies[-2][2],self.replies[-1][2],exported):
+                self.assertIn('另有 2 项未列出',content)
+                self.assertNotIn('6. 六',content)
+
+    def test_hidden_first_five_still_report_omissions_without_dm(self):
+        text='正文\n<<待确认>>\n'+'\n'.join('/tmp/item'+str(i) for i in range(7))+'\n<</待确认>>'
+        done=self.engine.final(self.question(),text)
+        self.assertEqual(done['data']['escalation_parse'],'all_hidden')
+        self.assertEqual(len(self.replies),1)
+        self.assertIn('另有 2 项未列出',self.replies[0][2])
 
     def test_pre_freeze_dm_plan_replaced_after_timezone_change(self):
         self.options['timezone']='UTC'
