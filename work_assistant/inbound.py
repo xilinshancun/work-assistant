@@ -102,7 +102,8 @@ def settings_hash(settings):
     # Presentation choices do not change authority or rebuild frozen payloads.
     presentation = {'group_ack_policy', 'group_final_delivery', 'ack_reaction', 'thinking_tick_s',
                     'thinking_tick_timeout_s', 'thinking_max_ticks', 'guest_card_note',
-                    'group_mention_back', 'p2p_ack_policy', 'thinking_slow_tick_s', 'thinking_total_ticks'}
+                    'group_mention_back', 'p2p_ack_policy', 'thinking_slow_tick_s', 'thinking_total_ticks',
+                    'timezone'}
     return digest({key: value for key, value in settings.items() if key not in presentation})
 
 
@@ -249,7 +250,6 @@ def parse_event(raw,settings,bot_id,clock=time.time):
     image_hint=e['message_type']=='image' or bool(count)
     if reason is None and not text and not image_hint:reason='empty_text'
     if reason is None and len(text)>8000:reason='oversized_text'
-    if reason in NOTICES and age<0:reason='future_timestamp'
     minimal={k:e[k] for k in ('message_id','create_time','chat_id','chat_type','sender_id','sender_type','message_type')}
     for field in ('reply_to','root_id','thread_id'):
         if field in e:
@@ -351,11 +351,14 @@ class Engine:
         if digest(raw)!=record['data']['text_hash']:raise ProtocolError('private request hash changed')
         return raw.decode('utf-8')
 
-    def message_info(self,record):
-        event=record['data']['event']
+    def event_time(self,event):
         zone=ZoneInfo(self.settings['timezone']) if 'timezone' in self.settings else None
         stamp=int(event['create_time'])/1000
-        local=datetime.fromtimestamp(stamp,zone) if zone else datetime.fromtimestamp(stamp).astimezone()
+        return datetime.fromtimestamp(stamp,zone) if zone else datetime.fromtimestamp(stamp).astimezone()
+
+    def message_info(self,record):
+        event=record['data']['event']
+        local=self.event_time(event)
         offset=local.strftime('%z')
         place='私聊' if event['chat_type']=='p2p' else '群聊话题' if event.get('thread_id') else '群聊'
         asker={'owner':'本人','guest_user':'群成员','guest_bot':'机器人'}[event.get('sender_class','owner')]
@@ -520,13 +523,13 @@ class Engine:
     def thinking(self,record):
         data=record['data']
         if data.get('progress_head') or data.get('progress_blocked'):return record
-        record=self.freeze_mention(record)
         if not data.get('thinking_intent'):
             if not data.get('progress_render'):
+                record=self.freeze_mention(record)
                 queued=data.get('sender_class','owner')!='owner' and not self.guest_slot(record)
                 record=self.save(record,progress_render={'queued':queued})
             queued=record['data']['progress_render']['queued']
-            card=self.card('正在思考','排队中' if queued else '处理中','收到，正在处理。',mention=record['data']['mention_back'])
+            card=self.card('正在思考','排队中' if queued else '处理中','收到，正在处理。',mention=record['data'].get('mention_back'))
             record=self.reply(record,'thinking',card,'interactive')
         return self.progress_result(record,'thinking',0)
 
@@ -554,21 +557,42 @@ class Engine:
         seq=data['progress_seq']+1
         kind='progress-'+str(seq)
         if data.get(kind+'_intent'):return self.progress_result(record,kind,seq)
+        fast_limit=self.settings.get('thinking_max_ticks',40)
+        total=self.settings.get('thinking_total_ticks',160)
+        if not fast_limit or not total:return record
+        # Only cards built since mention freezing began support slow and terminal
+        # frames. Even DMs and opted-out groups have the key, with a null value.
+        legacy='mention_back' not in data
+        if legacy and seq>fast_limit:return record
+        fast=self.settings.get('thinking_tick_s',15)
+        slow=self.settings.get('thinking_slow_tick_s',60)
+        budget=min(fast_limit,total)*fast+max(0,total-fast_limit)*slow
+        started=datetime.fromisoformat(data['thinking_intent']['at']).timestamp()
+        current=time.time()
+        expired=current-started>budget
+        if expired and legacy:return record
         render=data.get('progress_render')
+        if expired and render and not render.get('last'):
+            # No intent exists for this frame. Retire its number so the terminal
+            # frame gets a fresh request ID and never overwrites the old artifact.
+            record=self.save(record,progress_seq=seq,progress_render=None,expired_progress_seq=seq)
+            seq+=1
+            kind='progress-'+str(seq)
+            render=None
         if not render:
-            current=time.time()
-            fast=seq<=self.settings.get('thinking_max_ticks',40)
-            interval=self.settings.get('thinking_tick_s',15) if fast else self.settings.get('thinking_slow_tick_s',60)
-            if current-datetime.fromisoformat(data['progress_at']).timestamp()<interval:return record
-            seconds=max(0,int(current-datetime.fromisoformat(data['thinking_intent']['at']).timestamp()))
+            interval=fast if seq<=fast_limit else slow
+            if not expired and current-datetime.fromisoformat(data['progress_at']).timestamp()<interval:
+                return record
             steps,offset=self.progress_steps(record)
-            render={'seconds':seconds,'queued':data['status']=='guest_queued','steps':steps,
-                    'last':seq>self.settings.get('thinking_total_ticks',160)}
+            elapsed=max(0,time.time()-started)
+            if legacy and elapsed>budget:return record
+            render={'seconds':int(elapsed),'queued':data['status']=='guest_queued','steps':steps,
+                    'last':not legacy and (seq>total or elapsed>budget)}
             record=self.save(record,progress_render=render,progress_steps=steps,progress_offset=offset)
         note='排队中' if render['queued'] else '处理中'
         steps=render.get('steps',[])
         title=('正在处理' if steps else '正在思考')+' · '+elapsed_text(render['seconds'])
-        if render.get('last'):title=f"正在处理 · 已超过 {render['seconds']//60} 分钟"
+        if render.get('last'):title=f"正在处理 · 已超过 {max(1,render['seconds']//60)} 分钟"
         card=self.card(title,note,inbound_progress.body(steps),mention=data.get('mention_back'))
         delivery=dict(self._delivery(record,kind),update_parent=data['progress_head'])
         record=self.reply(record,kind,card,'interactive',delivery)
@@ -590,7 +614,7 @@ class Engine:
                 else:high=mid-1
             prefix=prefix[:low]
         for separator in ('\n\n','\n'):
-            end=text.rfind(separator,0,len(prefix)+len(separator))
+            end=text.rfind(separator,limit//2,len(prefix)+len(separator))
             if end>0 and text[:end].strip():
                 return text[:end],note,True
         return prefix,note,True
@@ -625,26 +649,28 @@ class Engine:
                 and not data.get('progress_blocked')):
             delivery['update_parent']=data['progress_head']
         msg_type='text'
+        truncated=False
         if title is not None:
+            original_note=note
             text,note,truncated=self.fit_answer(title,note,text,card_mode,mention)
-            if truncated:record=self.save(record,final_truncated=True)
             card=self.card(title,note,text,card_mode,mention)
             try:_reply_bytes(card,'interactive')
             except ValueError:
                 if guest:
-                    text=self.card(title,note,'回答包含无法展示的内容，已省略。',card_mode,mention)
+                    truncated=False
+                    text=self.card(title,original_note,'回答包含无法展示的内容，已省略。',card_mode,mention)
                     msg_type='interactive'
                 elif card_mode:raise
                 else:
                     note_line='\n'+note if note and note.strip() else ''
                     text='【'+title+'】'+note_line+'\n\n'+text
             else:text=card;msg_type='interactive'
-        return self._frozen_final(record,text,msg_type,status,delivery)
+        return self._frozen_final(record,text,msg_type,status,delivery,truncated=truncated)
 
     def _group_title(self,event):
         chat=event['chat_id']
         name=self.settings.get('group_names',{}).get(chat,'群聊 '+chat[-6:])
-        stamp=datetime.fromtimestamp(int(event['create_time'])/1000).strftime('%Y-%m-%d %H-%M-%S')
+        stamp=self.event_time(event).strftime('%Y-%m-%d %H-%M-%S')
         return stamp+' · '+name
 
     def export_reply(self,record):
@@ -765,14 +791,14 @@ class Engine:
                 record=self.save(record,history_error=type(exc).__name__)
         return self.save(record,status=status)
 
-    def _frozen_final(self,record,text,msg_type,status,delivery=None):
+    def _frozen_final(self,record,text,msg_type,status,delivery=None,*,truncated=False):
         """Freeze format and exact bytes; recovery never rebuilds a planned payload."""
         raw=_reply_bytes(text,msg_type)
         if delivery is None:delivery={}
         path=self.store.root/'inbound'/record['id']/('final.json' if msg_type=='interactive' else 'final.txt')
         private_write(path,raw)
         record=self.save(record,status='finalizing',completion_status=status,final_msg_type=msg_type,
-                         final_text_hash=digest(raw),final_delivery=delivery)
+                         final_text_hash=digest(raw),final_delivery=delivery,final_truncated=truncated)
         record=self.reply(record,'final',text,msg_type,delivery=delivery)
         return self.conclude(record)
 
@@ -1003,7 +1029,7 @@ class Engine:
                 if path.is_symlink() or not path.is_file() or digest(path.read_bytes())!=data.get('final_text_hash'):
                     raise ProtocolError('planned final artifact changed')
                 return self._frozen_final(record,path.read_bytes().decode('utf-8'),msg_type,data['completion_status'],
-                                          delivery=data.get('final_delivery',{}))
+                                          delivery=data.get('final_delivery',{}),truncated=data.get('final_truncated',False))
             if not data.get('final_receipt') and not data.get('final_delivery',{}).get('update_parent'):
                 record=self.save(record,error='interrupted_final_intent; inspect outgoing request, never resend')
             return self.conclude(record)

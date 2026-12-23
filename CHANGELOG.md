@@ -36,16 +36,20 @@ workflow can publish; normal test CI never uploads to a registry.
 - Accept image messages and images in posts. Flag unreadable images in replies.
 - Mention the person who asked in group and topic replies. Set
   `group_mention_back=false` to opt out. Bots never get a mention.
-- Show a progress card by default in groups and owner DMs. The answer replaces
-  the verified card. Choose `group_final_delivery=new_message` for a separate
-  group reply or `p2p_ack_policy=text` for the previous DM behavior.
+- Default `group_ack_policy` to `card`. Set it to `thread` to keep the previous
+  topic acknowledgement. Group answers to people always use cards.
+- Show a progress card by default in owner DMs. Set `p2p_ack_policy=text`
+  to keep separate text acknowledgements for deep tasks.
+- Replace the verified progress card with the answer by default. Choose
+  `group_final_delivery=new_message` for a separate group reply.
 - Show recent steps and elapsed time on progress cards. Long tasks switch to
   less frequent updates.
 - Accept deep answers up to 20,000 characters and flag shortened replies.
 - Tell people how to correct empty, oversized or unsupported messages.
 - Include quoted cards in follow-up context.
-- Give models the message time, chat type and asker role. Use `timezone` to
-  override the host's local time zone.
+- Give models the message time, chat type and asker role. Set `timezone` for
+  prompts, group history filenames and headers, and Paseo workspace names.
+  The settings hash excludes this key so pending work can continue.
 - Keep internal agent and event IDs out of group failure messages.
 - Keep replies and reactions in the original Feishu topic. Verify the topic
   on replies and every card update.

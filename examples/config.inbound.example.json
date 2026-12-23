@@ -12,6 +12,7 @@
   },
   "inbound": {
     "enabled": false,
+    "timezone": "Asia/Shanghai",
     "group_ack_policy": "card",
     "group_final_delivery": "patch",
     "group_mention_back": true,

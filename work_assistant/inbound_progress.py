@@ -68,6 +68,9 @@ def guest_steps(path, offset, previous):
     begin = raw.find(b'\n') + 1 if offset else 0
     complete = raw.rfind(b'\n') + 1
     if complete <= begin:
+        # A skipped tail can end just before the next line crosses the window.
+        if begin > offset - start:
+            return previous, start + begin
         if len(raw) == READ_LIMIT:
             return previous, start + len(raw)
         return previous, max(offset, start + complete)

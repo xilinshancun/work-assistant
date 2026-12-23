@@ -43,7 +43,7 @@ class Paseo:
     def __init__(self, settings, process=execute):
         self.settings = settings; self.process = process; self.argv = settings['paseo_argv']
 
-    def _output(self,args,cwd,mutating=False):
+    def _output(self,args,cwd,mutating=False,timeout=None):
         # Remove caller-agent scope so this durable top-level integration does
         # not silently inherit another conversation's workspace/parent linkage.
         from .process import subprocess_environment
@@ -51,7 +51,7 @@ class Paseo:
         env={k:v for k,v in env.items() if not k.startswith('PASEO_')}
         try:
             result=self.process(self.argv+args,'',cwd=cwd,env=env,inherit_env=False,
-                                timeout=self.settings['cli_timeout'],max_bytes=256*1024)
+                                timeout=self.settings['cli_timeout'] if timeout is None else timeout,max_bytes=256*1024)
         except OSError:
             error=ProtocolError if mutating else QueryError
             raise error('Paseo command unavailable; preserve original label/ID') from None
@@ -63,7 +63,8 @@ class Paseo:
         return result.stdout
 
     def tool_logs(self,bid,cwd):
-        return self._output(['logs',agent_id(bid),'--filter','tools','--tail','40'],cwd)
+        return self._output(['logs',agent_id(bid),'--filter','tools','--tail','40'],cwd,
+                            timeout=self.settings.get('thinking_tick_timeout_s',15))
 
     def call(self,args,cwd,mutating=False):
         output=self._output(args,cwd,mutating)

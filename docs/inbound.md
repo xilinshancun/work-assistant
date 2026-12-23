@@ -223,7 +223,7 @@ In either case, the reader continues with the other units.
 
 To collect owner group tasks in one Paseo project, set `paseo_project_id` to its ID.
 Keep `project_id` pointed at the local project with the read grant. The listener
-names each workspace with the local date, time and group label. You can map
+names each workspace with the message date, time and group label. You can map
 chat IDs to labels in `group_names`. Other groups use the last six characters of
 their chat ID. Labels never grant access.
 
@@ -272,8 +272,10 @@ If an authorized person sends an unsupported message type, more than 8,000
 characters or an empty question after the mention is removed, the listener
 quotes the message once with instructions for correcting it. This notice
 uses its own durable request ID `inbound:KEY:notice` and counts toward the
-sender's rate limit. It starts no classifier or model. Bots, rate-limited
-senders and messages with future timestamps never receive these notices.
+sender's rate limit. It starts no classifier or model. Bots and rate-limited
+senders receive no notices. The same clock tolerance applies to notices and
+questions. A timestamp up to `future_skew_s` seconds ahead of the listener's
+clock (30 by default) is within the window.
 
 Ignored records retain minimal metadata, and malformed
 records only a line hash/reason; unrelated message text is not copied. Accepted
@@ -329,9 +331,11 @@ Check provider image support and local retention before enabling intake.
 
 The classifier, owner deep request and guest prompt include the event time
 with UTC offset, location (DM, group or topic) and asker role. Set `timezone`
-to an IANA name such as `Asia/Shanghai` if the host's local zone differs from
-the owner's. This setting changes model input and participates in the settings
-hash. Finish pending work before changing it.
+to an IANA name such as `Asia/Shanghai` to override the host's local zone.
+The listener uses this zone for message times in prompts, group history
+filenames and headers, and Paseo workspace names. It excludes `timezone`
+from the settings hash, so changing it lets pending work continue and
+leaves frozen replies intact.
 
 When DSH runs, it returns only `wa.inbound.v1` with exact `schema,decision,answer,confidence,reason`
 fields. Tool use, malformed JSON, nonfinite/low confidence or failure escalates.
@@ -440,8 +444,9 @@ Each card has a blue “快速回答” / “深度分析” header, a small gra
 a divider and the answer in `plain_text` (Markdown symbols are not interpreted).
 The listener fits each owner or guest answer into 4,500 characters and a
 16 KiB UTF-8 card, leaving room for the header, mention and notes. When
-shortening an answer, it uses the last paragraph break that fits, then a
-line break if available, then a hard cut. The note adds “内容较长，已截断”.
+shortening an answer, it prefers the last paragraph break that keeps at
+least 2,250 characters, then the last line break meeting that threshold.
+Otherwise it cuts at the limit. The note adds “内容较长，已截断”.
 Owner DMs with `p2p_ack_policy=text` can fall back to a text reply when the
 card validator rejects content such as a bare HTTP URL. Recovery preserves
 the original format.
@@ -514,13 +519,22 @@ steps and does not count toward the task's query failure limit.
 The listener updates at most once per poll. The first `thinking_max_ticks`
 updates (40 by default) use `thinking_tick_s` (15 seconds). Further updates
 use `thinking_slow_tick_s` (60 seconds). Both intervals have a 10-second
-minimum. After `thinking_total_ticks` regular updates (160), one last frame
-shows “正在处理 · 已超过 N 分钟”. The bot needs message update permission.
-Progress PATCH calls use the shorter of `thinking_tick_timeout_s` and the
-configured CLI timeout. If the initial group POST is known never to have
-started, the listener tries a reaction. An unverified initial card or
-progress update stops further updates and leaves the answer as a separate
-quoted reply.
+minimum. `thinking_total_ticks` caps regular updates across both phases
+(160 by default). Setting either count to zero disables all progress
+updates, including the last frame. The initial card and answer still appear.
+
+For new cards, one last frame shows “正在处理 · 已超过 N 分钟” once the
+count limit is reached or the combined time budget expires. With defaults
+the budget is 40 × 15 seconds plus 120 × 60 seconds, or 130 minutes.
+Cards created before slow updates were introduced stop at the original
+fast limit and receive no last frame.
+
+The bot needs message update permission. Paseo tool log reads use
+`thinking_tick_timeout_s` (15 seconds by default). Progress PATCH calls
+use the shorter of that timeout and the configured CLI timeout.
+If the initial group POST is known never to have started, the listener tries
+a reaction. An unverified initial card or progress update stops further
+updates and leaves the answer as a separate quoted reply.
 
 With `group_final_delivery` set to `patch` (the default), the answer replaces
 the verified progress card in place using `messages.update_card`. This

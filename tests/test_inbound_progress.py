@@ -41,13 +41,19 @@ class Steps(unittest.TestCase):
         self.assertEqual(progress.owner_steps('[Read] secret\n' + '[Shell] x\n'*40), [['command', 40]])
         self.assertEqual(progress.owner_steps('unstructured\n[bad1] foo'), [])
 
-    def test_logs_adapter_uses_inspect_settings_and_text(self):
+    def test_logs_adapter_uses_progress_timeout_and_text(self):
         call = Mock(return_value=ProcessResult(stdout='[Shell] x'))
         cli = Paseo(dict(paseo_argv=['fixture'], cli_timeout=75), process=call)
         self.assertEqual(cli.tool_logs('agent_fixture', '/fixture'), '[Shell] x')
         self.assertEqual(call.call_args.args[0], ['fixture','logs','agent_fixture','--filter','tools','--tail','40'])
         kwargs = call.call_args.kwargs
-        self.assertEqual((kwargs['cwd'], kwargs['timeout'], kwargs['inherit_env']), ('/fixture', 75, False))
+        self.assertEqual((kwargs['cwd'], kwargs['timeout'], kwargs['inherit_env']), ('/fixture', 15, False))
+        cli.settings['thinking_tick_timeout_s'] = 9
+        cli.tool_logs('agent_fixture', '/fixture')
+        self.assertEqual(call.call_args.kwargs['timeout'], 9)
+        call.return_value = ProcessResult(stdout='{}')
+        cli.call(['inspect','agent_fixture','--json'], '/fixture')
+        self.assertEqual(call.call_args.kwargs['timeout'], 75)
         call.return_value = ProcessResult(timed_out=True)
         with self.assertRaises(QueryError):
             cli.tool_logs('agent_fixture', '/fixture')
@@ -80,7 +86,7 @@ class Presentation(unittest.TestCase):
                             thinking_total_ticks=120)
         self.assertEqual(h, inbound.settings_hash(self.new_engine().settings))
         self.options['timezone'] = 'Asia/Shanghai'
-        self.assertNotEqual(h, inbound.settings_hash(self.new_engine().settings))
+        self.assertEqual(h, inbound.settings_hash(self.new_engine().settings))
         for name, value in [('timezone', '../test'), ('timezone', 'No/Such_Zone'), ('timezone', None),
                             ('group_mention_back', 1), ('p2p_ack_policy', 'thread'),
                             ('thinking_slow_tick_s', 0), ('thinking_total_ticks', True)]:
@@ -219,7 +225,7 @@ class Presentation(unittest.TestCase):
         self.engine = self.new_engine()
         r = self.engine.acknowledge(self.accept(**ext.GROUP))
         start = datetime.fromisoformat(r['data']['progress_at']).timestamp()
-        for seconds, seq in [(14,0), (16,1), (45,1), (80,2), (145,3), (500,3)]:
+        for seconds, seq in [(14,0), (15,1), (45,1), (75,2), (145,3), (500,3)]:
             stamp = datetime.fromtimestamp(start+seconds,timezone.utc).isoformat()
             with patch.object(time, 'time', return_value=start+seconds), patch.object(inbound,'now',return_value=stamp):
                 r = self.engine.tick(r)
@@ -293,7 +299,7 @@ class Presentation(unittest.TestCase):
         fields = dict(ext.GROUP, sender_id='ou_guest1', message_type='file', create_time=str(int(time.time()*1000)-1000))
         for i,changes in enumerate([dict(chat_type='p2p'), dict(sender_type='bot'), dict(sender_type='app'),
                                     dict(sender_id='ou_bot'),dict(chat_id='oc_other'),dict(mentions=[]),
-                                    dict(create_time='1'),dict(create_time=str(int(time.time()*1000)+15000))]):
+                                    dict(create_time='1'),dict(create_time=str(int(time.time()*1000)+31000))]):
             r = self.engine.advance(self.accept(**dict(fields,message_id=mid(i),**changes)))
             self.assertEqual(r['data']['status'],'ignored')
             self.assertNotIn('accepted_at',r['data'])
@@ -357,7 +363,8 @@ class Presentation(unittest.TestCase):
         self.engine = self.new_engine()
         for i,(text,expected) in enumerate([
                 ('a'*4500,'a'*4500), ('a'*4501,'a'*4500), ('a'*4500+'\n\nend','a'*4500),
-                ('one\n\ntwo\n\nthree\n'+'x'*4500, 'one\n\ntwo'), ('one\ntwo\n'+'x'*4500,'one\ntwo')]):
+                ('a'*2250+'\n\nthree\n'+'x'*4500, 'a'*2250),
+                ('one\n'+'x'*4500, 'one\n'+'x'*4496)]):
             r = self.accept(**ext.GROUP, message_id=mid(i),sender_id='ou_guest1')
             done = self.engine.final(self.engine.save(r,image_errors=['missing']),text)
             raw = self.replies[-1][2]
@@ -406,3 +413,175 @@ class Presentation(unittest.TestCase):
                     self.assertIn('深度处理未完成，详情见本地记录。',raw)
                 else:
                     self.assertIn(marker,raw)
+
+    def test_old_progress_never_restarts_or_gets_a_last_frame(self):
+        for i, (age, seq) in enumerate([(259200,40), (259200,1), (900,40), (900,39)]):
+            with self.subTest(age=age, seq=seq):
+                r = self.engine.acknowledge(self.accept(**ext.GROUP, message_id=mid(i)))
+                data = r['data']
+                data.pop('mention_back',None)
+                data.pop('progress_version',None)
+                data.pop('progress_stopped',None)
+                data.update(status='outcome_unknown',progress_seq=seq)
+                self.store.update_record(r['id'],data)
+                start = datetime.fromisoformat(data['thinking_intent']['at']).timestamp()
+                before = len(self.replies)
+                with patch.object(time,'time',return_value=start+age):
+                    self.new_engine().advance(self.store.get(r['id']))
+                self.assertEqual(len(self.replies)-before, int(age==900 and seq==39))
+
+    def test_stale_new_progress_sends_only_one_terminal_frame(self):
+        r = self.engine.acknowledge(self.accept())
+        r = self.engine.save(r, status='gpt_dispatching', progress_seq=1)
+        start = datetime.fromisoformat(r['data']['thinking_intent']['at']).timestamp()
+        with patch.object(time,'time',return_value=start+259200):
+            r = self.new_engine().advance(r)
+            self.new_engine().advance(self.due(r))
+        self.assertEqual(len(self.replies),2)
+        self.assertIn('正在处理 · 已超过 4320 分钟',self.replies[-1][2])
+
+    def test_either_zero_cap_disables_all_progress(self):
+        for i, name in enumerate(('thinking_max_ticks','thinking_total_ticks')):
+            with self.subTest(name=name), patch.dict(self.options,{name:0}):
+                self.engine = self.new_engine()
+                r = self.engine.acknowledge(self.accept(message_id=mid(i)))
+                before = len(self.replies)
+                r = self.engine.tick(self.due(r))
+                self.assertEqual(len(self.replies),before)
+                self.assertEqual(self.engine.final(r,'answer')['data']['final_delivery']['update_parent'],'synthetic')
+
+    def test_terminal_frame_never_says_zero_minutes(self):
+        self.options.update(thinking_total_ticks=1,thinking_max_ticks=1)
+        self.engine = self.new_engine()
+        r = self.engine.acknowledge(self.accept())
+        r = self.engine.save(r,progress_seq=1)
+        start = datetime.fromisoformat(r['data']['thinking_intent']['at']).timestamp()
+        with patch.object(time,'time',return_value=start+30):
+            self.engine.tick(self.due(r))
+        self.assertNotIn('已超过 0 分钟',self.replies[-1][2])
+        self.assertIn('已超过 1 分钟',self.replies[-1][2])
+
+    def test_elapsed_and_budget_checked_after_tool_logs(self):
+        self.options.update(thinking_max_ticks=1,thinking_total_ticks=2)
+        self.engine = self.new_engine()
+        for i, (after, title) in enumerate([(29,'正在处理 · 29 秒'), (76,'正在处理 · 已超过 1 分钟')]):
+            with self.subTest(after=after):
+                r = self.engine.acknowledge(self.accept(**ext.GROUP,message_id=mid(i)))
+                r = self.engine.save(r,status='gpt_running',agent_id='agent_fixture',cwd=str(self.root))
+                start = datetime.fromisoformat(r['data']['thinking_intent']['at']).timestamp()
+                with patch.object(time,'time',return_value=start+20) as clock:
+                    def logs(*args):
+                        clock.return_value = start+after
+                        return '[Read] x'
+                    self.paseo.tool_logs = logs
+                    r = self.engine.tick(r)
+                self.assertIn(title,self.replies[-1][2])
+                self.assertEqual(r['data']['progress_stopped'],after>75)
+
+    def test_short_step_crossing_window_after_skipped_tail(self):
+        path = self.root/'stream'
+        a = b'x'*950+b'\n'
+        b = stream('mcp__project__read_file')
+        c = stream('mcp__project__search')
+        path.write_bytes(a+b+c)
+        offset, groups = 0, []
+        with patch.object(progress,'READ_LIMIT',512):
+            for _ in range(3):
+                groups,offset = progress.guest_steps(path,offset,groups)
+        self.assertEqual(groups,[['read',1],['search',1]])
+        self.assertEqual(offset,len(a+b+c))
+
+    def test_short_heading_does_not_discard_list(self):
+        text = 'Title\n\n' + ('x'*21+'\n')*300
+        shown,_,cut = self.engine.fit_answer('Title',None,text,True,None)
+        self.assertTrue(cut)
+        self.assertEqual(len(shown),4494)
+        self.assertEqual(shown,text[:4494])
+
+    def test_rejected_guest_answer_drops_cut_flag_and_note(self):
+        self.options.update(guest_card_note='提示')
+        self.engine = self.new_engine()
+        r = self.accept(**ext.GROUP,sender_id='ou_guest1')
+        r = self.engine.save(r,image_errors=['missing'])
+        bad = 'ht'*12+'tps://'*12+'x'*5000
+        done = self.engine.final(r,bad)
+        raw = self.replies[-1][2]
+        self.assertIn('回答包含无法展示的内容，已省略。',raw)
+        self.assertIn('提示 · 部分图片未能读取',raw)
+        self.assertNotIn('已截断',raw)
+        self.assertIs(done['data']['final_truncated'],False)
+
+    def test_failed_validation_cannot_mark_diagnostic_as_cut(self):
+        r = self.accept(**ext.GROUP)
+        with self.assertRaises(ValueError):
+            self.engine.final(r,'ht'*12+'tps://'*12+'x'*5000)
+        r = self.store.get(r['id'])
+        self.assertNotIn('final_truncated',r['data'])
+        done = self.engine.processing_error(r,ValueError())
+        self.assertIs(done['data']['final_truncated'],False)
+
+    def test_cut_flag_frozen_with_hash_and_preserved_on_recovery(self):
+        r = self.accept(**ext.GROUP)
+        with patch.object(self.engine,'save',wraps=self.engine.save) as save, \
+                patch.object(self.engine,'reply',side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.final(r,'x'*5000)
+        changes = [c.kwargs for c in save.call_args_list if 'final_truncated' in c.kwargs]
+        self.assertEqual(len(changes),1)
+        self.assertIn('final_text_hash',changes[0])
+        done = self.new_engine().advance(self.store.get(r['id']))
+        self.assertIs(done['data']['final_truncated'],True)
+
+    def test_notice_respects_configured_future_skew(self):
+        self.options.update(future_skew_s=12)
+        self.engine = self.new_engine()
+        with patch.object(time,'time',return_value=1700000000):
+            for i, delta in enumerate((1,12,13)):
+                with self.subTest(delta=delta):
+                    r = self.accept(**ext.GROUP,message_id=mid(i),message_type='file',
+                                    create_time=str((1700000000+delta)*1000))
+                    self.assertEqual(r['data']['reason'],'unsupported_message' if delta<=12 else 'future_timestamp')
+                    self.engine.advance(r)
+        self.assertEqual(len(self.replies),2)
+
+    def test_timezone_change_keeps_pending_event_and_aligns_local_names(self):
+        history = self.root/'history'
+        history.mkdir(mode=0o700)
+        self.options.update(group_history_dir=str(history),paseo_project_id='prj_fixture')
+        self.engine = self.new_engine()
+        stamp = datetime(2026,12,23,17,30,45,tzinfo=timezone.utc).timestamp()
+        with patch.object(time,'time',return_value=stamp):
+            r = self.accept(**ext.GROUP,create_time=str(int(stamp*1000)))
+        for zone, expected in [('UTC','2026-12-23 17-30-45'),('Asia/Shanghai','2026-12-24 01-30-45')]:
+            self.options['timezone'] = zone
+            self.engine = self.new_engine()
+            with self.subTest(zone=zone):
+                self.assertTrue(self.engine._group_title(r['data']['event']).startswith(expected))
+        r = self.engine.advance(r)
+        self.assertIn('2026-12-24 01:30',self.paseo.request['message_info'])
+        self.assertTrue(r['data']['workspace_intent']['title'].startswith(expected))
+        self.engine.advance(r)
+        path = next(history.iterdir())
+        self.assertTrue(path.name.startswith(expected))
+        self.assertTrue(path.read_text().startswith(expected))
+
+    def test_overdue_unsent_render_is_not_posted_on_restart(self):
+        for i, legacy in enumerate((True,False)):
+            with self.subTest(legacy=legacy):
+                r = self.engine.acknowledge(self.accept(message_id=mid(i)))
+                r = self.engine.save(r,status='gpt_dispatching')
+                if legacy:
+                    r['data'].pop('mention_back')
+                    self.store.update_record(r['id'],r['data'])
+                r = self.crash_before_intent(self.due(r),'progress-1')
+                frozen = self.store.root/'inbound'/r['id']/'progress-1.json'
+                original = frozen.read_bytes()
+                before = len(self.replies)
+                start = datetime.fromisoformat(r['data']['thinking_intent']['at']).timestamp()
+                with patch.object(time,'time',return_value=start+259200):
+                    r = self.new_engine().advance(r)
+                    self.new_engine().advance(self.due(r))
+                self.assertEqual(frozen.read_bytes(),original)
+                self.assertNotIn('progress-1_intent',r['data'])
+                self.assertEqual(len(self.replies)-before, int(not legacy))
+                if not legacy:
+                    self.assertIn('已超过 4320 分钟',self.replies[-1][2])
