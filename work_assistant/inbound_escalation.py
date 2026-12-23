@@ -9,7 +9,7 @@ from .util import dumps, outbound_guard
 OPEN = '<<待确认>>'
 CLOSE = '<</待确认>>'
 LIST_MARK = re.compile(r'^(?:[-•*+·](?=\s)|[（(]\d+[）)]|\d+[.．、](?!\d)|\d+[)）]|[一二三四五六七八九十]+[.．、)）])\s*')
-MARKER = re.compile(r'[<＜《〈【「『\[«]\s*[/／]?\s*待\s*确\s*认\s*[>＞》〉】」』\]»]')
+MARKER = re.compile(r'(?:[<＜《〈【「『\[«]\s*)+[/／]?\s*待\s*确\s*认(?:\s*[>＞》〉】」』\]»])+')
 HIDDEN = '[已隐藏]'
 # The shared message adapter limits the entire open ID, including ou_, to 200.
 OWNER_ID = re.compile(r'ou_[A-Za-z0-9_-]{1,197}')
@@ -45,16 +45,25 @@ def shorten(text, limit):
 def parse(text):
     """Accept one delimited block. Never forward a malformed marker sequence."""
     lines = text.splitlines()
-    markers = [i for i,line in enumerate(lines) if MARKER.search(line)]
+    markers = []
+    body_lines = []
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if MARKER.fullmatch(stripped):
+            markers.append(i)
+            continue
+        # Allow a closing delimiter with a suffix only while awaiting the second marker.
+        if len(markers) == 1 and stripped.startswith(CLOSE):
+            markers.append(i)
+            line = stripped[len(CLOSE):].lstrip()
+        body_lines.append((i, line.replace(OPEN, '').replace(CLOSE, '')))
     if not markers:
-        return text, [], False
+        return text.replace(OPEN, '').replace(CLOSE, ''), [], False
     if (len(markers) != 2 or lines[markers[0]].strip() != OPEN
-            or not lines[markers[1]].strip().startswith(CLOSE)
-            or MARKER.search(lines[markers[1]].strip()[len(CLOSE):])):
-        return '\n'.join(line for line in lines if not MARKER.search(line)).strip(), [], 'malformed_marker'
+            or not lines[markers[1]].strip().startswith(CLOSE)):
+        return '\n'.join(line for _,line in body_lines).strip(), [], 'malformed_marker'
     start,end = markers
-    trailing = lines[end].strip()[len(CLOSE):].strip()
-    body = '\n'.join(lines[:start] + ([trailing] if trailing else []) + lines[end+1:]).rstrip()
+    body = '\n'.join(line for i,line in body_lines if i < start or i >= end).rstrip()
     items, seen = [], set()
     has_visible_text = False
     for line in lines[start+1:end]:

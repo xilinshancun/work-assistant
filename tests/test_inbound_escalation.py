@@ -50,11 +50,30 @@ class Blocks(unittest.TestCase):
         self.assertEqual(esc.parse('<<待确认>>\n1. 12.31前确认\n- * 保留\n<</待确认>>')[1],
                          ['12.31前确认','* 保留'])
 
+    def test_inline_confirmation_keeps_sentence_and_numbered_list(self):
+        for text in ('上线时间【待确认】，其余三项已就绪：接口、文档、测试。',
+                     '1. 接口已就绪\n2. 上线时间：「待确认」，由负责人定\n3. 文档[待确认]'):
+            with self.subTest(text=text):
+                self.assertEqual(esc.parse(text),(text,[],False))
+
+    def test_inline_exact_tokens_remove_only_tokens(self):
+        text='前<<待确认>>中<</待确认>>后\r\n状态【待确认】\r\n'
+        self.assertEqual(esc.parse(text),('前中后\r\n状态【待确认】\r\n',[],False))
+
+    def test_unclosed_block_keeps_all_non_marker_lines(self):
+        text='上线时间【待确认】\n  <<待确认>>\n保留<<待确认>>这行\n文档[待确认]'
+        self.assertEqual(esc.parse(text),('上线时间【待确认】\n保留这行\n文档[待确认]',[],'malformed_marker'))
+
+    def test_malformed_block_keeps_close_suffix(self):
+        text='前言\n《待确认》\n说明\n<</待确认>> 后续「待确认」\n< < / 待 确 认 > >'
+        self.assertEqual(esc.parse(text),('前言\n说明\n后续「待确认」',[],'malformed_marker'))
+
     def test_marker_whitespace_and_trailing_body(self):
         for space in (' ', '\u3000'):
             text='正文\n'+space+'<<待确认>>'+space+'\n事项\n<</待确认>>'+space+'\n补充'
             self.assertEqual(esc.parse(text),('正文\n补充',['事项'],False))
         self.assertEqual(esc.parse(ANSWER+' trailing')[0],'正文\ntrailing')
+        self.assertEqual(esc.parse(ANSWER+'\n<</待确认>>补充'),('正文\n补充',['审批日期','指定人选'],False))
 
     def test_multiple_mentions_bound_by_key_not_position(self):
         card = json.loads(inbound.Engine.card('Title',None,'text',mention='ou_guest1',
@@ -162,9 +181,19 @@ class Forwarding(unittest.TestCase):
         self.assertNotIn('escalation',done['data'])
         self.assertEqual(len(self.replies),2)
 
+    def test_inline_mentions_keep_valid_block_and_owner_dm(self):
+        text='上线时间【待确认】，文档<<待确认>>已就绪\n<<待确认>>\n日期「待确认」\n<</待确认>> 其余[待确认]'
+        done=self.engine.final(self.question(),text)
+        self.assertNotIn('escalation_parse',done['data'])
+        self.assertEqual(done['data']['escalation']['items'],['日期「待确认」'])
+        self.assertEqual(len(self.replies),2)
+        body=parse_card(self.replies[0][2])['elements'][1]['text']['content']
+        self.assertEqual(body,'上线时间【待确认】，文档已就绪\n其余[待确认]')
+        self.assertIn('日期「待确认」',self.replies[1][2])
+
     def test_malformed_markers_never_forward_or_display(self):
         for i,text in enumerate(['正文\n《待 确 认》',ANSWER+'\n< 待 确认 >',ANSWER+'\n'+ANSWER,
-                                 'intro\n<<待确认>>\nitem','inline <<待确认>>','<</待确认>>\ntext']):
+                                 'intro\n<<待确认>>\nitem','intro\n【待确认】','<</待确认>>\ntext']):
             with self.subTest(i=i):
                 done=self.engine.final(self.question(i),text)
                 self.assertEqual(done['data']['escalation_parse'],'malformed_marker')
