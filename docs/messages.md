@@ -282,8 +282,10 @@ retain the default project and cutoff footer. Personal signatures belong only
 in private local configuration.
 
 
-### 显式恢复发送前的认证失败
+### 显式恢复发送前的预检失败
 
-`send` 的原请求参数增加 `--retry-preflight --reason "操作者核查依据"`，先 dry-run，再 confirm。此入口仅接受原 action 的 `failed/not_sent`，且错误精确为 `authentication_failed_before_send; no message request started`、message_id 为空、未 ACK、expected_sender_app_id 为空；回复、更新、已决议记录及任何未知状态均拒绝。原身份、目标、内容、私有源文件和 UUID 必须一致。已 completed 的请求仍返回 no-op。
+机器人 CLI 认证预检可在 1 秒和 3 秒后各重试一次，进程按解析后的可执行文件、参数、配置目录、配置文件版本、profile 和应用 ID 缓存成功结果 10 分钟，仅新客户端首次认证时检查有效期，写入发送意图后不会因过期重新认证。
+
+在原 `send` 命令上增加 `--retry-preflight --reason "操作者核查依据"`，先 dry-run，再 confirm。原动作必须是 `failed/not_sent`，且日志证明认证失败或引用回复的原消息预检失败。请求须未收到 ACK、没有 message_id、没有待核实请求。更新、已决议记录及任何未知状态均拒绝。原身份、目标、内容、私有源文件和 UUID 必须一致。已完成的请求仍返回 no-op。
 
 预览不联网、不写恢复审计。confirm 在原请求与目标内容双锁内重新核对，先原子保存完整失败状态、操作者 reason 与恢复意图，再走原认证和发送前意图记录，最多发起一次消息 POST。原 action/request-id/UUID 不变；保留历史失败审计，不清除 journal，不创建替代动作。若认证再次失败，仍记 failed/not_sent；若已进入 sending 后超时或崩溃，仍须 inspect，不能再通过本入口重发。该能力不授权自动恢复、改稿或新目标发送。

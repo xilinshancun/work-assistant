@@ -117,10 +117,11 @@ class Presentation(unittest.TestCase):
             self.engine = self.new_engine()
             self.engine.reactor = Mock(return_value={})
             r = self.engine.acknowledge(self.accept(**ext.GROUP, message_id=mid(i), **fields))
-            self.assertIsNone(r['data']['mention_back'])
+            self.assertEqual(r['data']['mention_back'], 'ou_guest1' if fields else None)
             self.options['group_mention_back'] = True
             self.new_engine().final(r, 'answer')
-        for _, _, raw in self.replies:
+        self.assertTrue(self.replies[0][2].startswith('<at user_id="ou_guest1"></at> '))
+        for _, _, raw in self.replies[1:]:
             self.assertNotIn('<at', raw)
 
     def test_frozen_thinking_tick_final_and_notice(self):

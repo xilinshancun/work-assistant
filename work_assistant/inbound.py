@@ -15,7 +15,6 @@ import time
 import unicodedata
 from .config import load, resolve_path
 from .executors import Providers
-from .feishu import APIError
 from .inbound_paseo import Paseo, Worktrees, ProtocolError, QueryError, APP, private_write, read_result
 from .inbound_transport import Consumer, MAX_LINE
 from .lark_cli import LarkCLI
@@ -32,7 +31,7 @@ KIND='inbound_event'
 ACTIVE={'escalating','preparing_workspace','gpt_dispatching','gpt_running','outcome_unknown'}
 RESULT='.wa-inbound-result.json'
 MAX_QUERY_FAILURES=10
-PATCH_BACKOFF=(2,5,10)
+PREFLIGHT_BACKOFF=(2,5,10)
 NOTICES={
     'unsupported_message':'暂不支持这种消息，请改发文字或图片。',
     'oversized_text':'内容超过 8000 字，请精简后再发。',
@@ -135,6 +134,11 @@ def validate(conf,store,enabled=False):
         except (ValueError,ZoneInfoNotFoundError):
             raise ValueError('inbound.timezone must be an IANA zone name') from None
     inbound_guest.validate(value)
+    label=value.get('guest_owner_label')
+    if label and (escalation.clean(label)!=label or escalation.HIDDEN in label):
+        value['guest_owner_label']='负责人'
+    if 'guest_card_note' in value:
+        value['guest_card_note']=escalation.clean(value['guest_card_note'])
     names=value.get('group_names',{})
     if type(names) is not dict or any(
             not re.fullmatch(r'oc_[A-Za-z0-9_-]{1,200}',k) or type(v) is not str or
@@ -388,8 +392,9 @@ class Engine:
             data=record['data']
         if not data.get('ack_mode'):
             group=data['event']['chat_type']=='group'
-            mode=('reaction' if data.get('bot_reply')=='text' else
-                  self.settings.get('group_ack_policy','card') if group else
+            policy=self.settings.get('group_ack_policy','card')
+            mode=('reaction' if data.get('bot_reply')=='text' and policy!='none' else
+                  policy if group else
                   'card' if self.settings.get('p2p_ack_policy','card')=='card' else 'private_text')
             record=self.save(record,ack_mode=mode,ack_emoji=self.settings.get('ack_reaction','Get') if mode=='reaction' else None,
                              group_final_delivery=data.get('group_final_delivery') if group else 'patch')
@@ -418,6 +423,9 @@ class Engine:
     def _send(self,request,chat,path):
         _,key,kind=request.split(':')
         data=self.store.get(key)['data'];intent=data[kind+'_intent']
+        retry={}
+        if data.get(kind+'_send_retries'):
+            retry=dict(retry_preflight=True,reason='Inbound journal verified failure before POST')
         if kind=='escalation':
             decision=data.get('escalation',{})
             attempt=data.get('escalation_attempt',{})
@@ -431,7 +439,7 @@ class Engine:
                     or Path(path)!=self.store.root/'inbound'/key/'escalation.json'
                     or Path(path).is_symlink() or digest(Path(path).read_bytes())!=attempt['text_hash']):
                 raise ProtocolError('invalid owner escalation target or artifact')
-            return send_message(self.store,self.conf['publisher'],request,'open_id',chat,None,confirm=True,card_file=path)
+            return send_message(self.store,self.conf['publisher'],request,'open_id',chat,None,confirm=True,card_file=path,**retry)
         if intent['request_id']!=request or data['event']['chat_id']!=chat:
             raise ProtocolError('reply intent does not match original inbound chat')
         delivery=intent.get('delivery',{})  # Old frozen intents retain ordinary send.
@@ -453,6 +461,7 @@ class Engine:
             if data.get(kind+'_patch_retries'):
                 retry['retry_preflight_hash']=intent['text_hash']
             return messages.update_card(self.store,publisher,delivery['update_parent'],request,path,confirm=True,**retry)
+        kwargs.update(retry)
         if Path(path).suffix=='.json':
             return send_message(self.store,self.conf['publisher'],request,'chat_id',chat,None,confirm=True,card_file=path,**kwargs)
         return send_message(self.store,self.conf['publisher'],request,'chat_id',chat,path,confirm=True,**kwargs)
@@ -481,18 +490,25 @@ class Engine:
         data=record['data']
         intent=data[kind+'_intent']
         request=intent['request_id']
-        delivery=intent['delivery']
-        try:receipt=self.sender(request,data['event']['chat_id'],str(path))
+        delivery=intent.get('delivery',{})
+        target=intent['receive_id'] if kind=='escalation' else data['event']['chat_id']
+        try:receipt=self.sender(request,target,str(path))
         except BaseException as exc:
             receipt={'status':'outcome_unknown','verification_status':'unresolved'}
-            if (kind in ('final','done') and delivery.get('update_parent')
-                    and isinstance(exc,(messages.MessageError,APIError))
-                    and messages.patch_not_sent(self.store,request,delivery['update_parent'])):
-                receipt={'status':'failed','verification_status':'not_updated'}
+            if kind=='escalation' and messages._find(self.store,messages._action_id(request)) is None:
+                receipt={'status':'failed','verification_status':'not_sent'}
+            if kind in ('final','done') and delivery.get('update_parent'):
+                if messages._find(self.store,messages._action_id(request)) is None:
+                    entry={'kind':kind,'at':now(),'error_type':type(exc).__name__}
+                    record=self.save(record,patch_attempts=data.get('patch_attempts',[])+[entry])
+                if isinstance(exc,Exception) and messages.patch_not_sent(self.store,request,delivery['update_parent']):
+                    receipt={'status':'failed','verification_status':'not_updated'}
             record=self.save(record,**{kind+'_receipt':receipt})
             if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
             return record
-        if type(receipt) is not dict:raise ProtocolError('message receipt is invalid; inspect original request ID')
+        if type(receipt) is not dict:
+            if kind!='escalation':raise ProtocolError('message receipt is invalid; inspect original request ID')
+            receipt={'status':'outcome_unknown','verification_status':'unresolved'}
         return self.save(record,**{kind+'_receipt':receipt})
 
     def freeze_mention(self,record):
@@ -500,7 +516,8 @@ class Engine:
         if 'mention_back' in data:return record
         event=data['event']
         target=None
-        if (self.settings.get('group_mention_back',True) and event['chat_type']=='group'
+        if ((data.get('bot_reply')=='text' or self.settings.get('group_mention_back',True))
+                and event['chat_type']=='group'
                 and data.get('sender_class','owner') in ('owner','guest_user','guest_bot')
                 and not data.get('thinking_intent') and not data.get('progress_render')
                 and re.fullmatch(r'ou_[A-Za-z0-9_-]{1,200}',event['sender_id'])):
@@ -691,10 +708,11 @@ class Engine:
         bot_text=data.get('bot_reply')=='text'
         plan={}
         tail=[]
-        if guest:
-            text,items,malformed=escalation.parse(text)
-            if malformed:plan['escalation_parse']='malformed'
+        if guest and data.get('guest_prompt_version',0)>=2:
+            text,items,reason=escalation.parse(text)
+            if reason:plan['escalation_parse']=reason
             if items:
+                if not text.strip():text='以下几项需要确认。'
                 plan=self.plan_escalation(record,items)
                 if not bot_text:
                     tail=escalation.group_tail(plan['escalation'],escalation.owner_label(self.settings))
@@ -705,7 +723,6 @@ class Engine:
         delivery=self._delivery(record,'final')
         if guest:
             title,note='工作助理','' if bot_text else inbound_guest.card_note(self.settings)
-            if tail:note=escalation.clean(note)
             text=inbound_guest.answer_text(text)
         elif card_mode and not title:
             title,note='工作助理','需要进一步确认'
@@ -752,7 +769,7 @@ class Engine:
         return stamp+' · '+name
 
     def export_reply(self,record):
-        """A private, reproducible view of verified group replies. No transport calls."""
+        """Export verified replies and explicitly labeled unsent drafts. No transport calls."""
         folder=self.settings.get('group_history_dir')
         data=record['data'];event=data['event']
         if (not folder or event['chat_type']!='group' or (event['sender_id']!=self.settings['owner_open_id'] and data.get('sender_class') not in ('guest_bot','guest_user'))
@@ -760,7 +777,8 @@ class Engine:
                 or (self.settings.get('group_scope')!='all' and event['chat_id']!=self.settings['test_chat_id'])):
             return
         receipt=data.get('final_receipt',{})
-        if receipt.get('verification_status')!='verified' and receipt.get('action_id'):
+        failed=data.get('status')=='final_failed' or data.get('group_delivery_result')=='final_failed'
+        if not failed and receipt.get('verification_status')!='verified' and receipt.get('action_id'):
             # A later read-only inspection may have verified an older ambiguous receipt.
             action=self.store.get(receipt['action_id']);observed=action['data']
             if (action['kind']!='outgoing_message' or observed.get('request_id')!='inbound:'+record['id']+(':final-reply' if data.get('final_fallback') else ':final')
@@ -768,7 +786,7 @@ class Engine:
                     or observed.get('text_sha256')!=data.get('final_text_hash')):
                 raise ProtocolError('reply observation does not match event')
             receipt=observed
-        if (receipt.get('status')!='completed' or receipt.get('verification_status')!='verified'
+        if not failed and (receipt.get('status')!='completed' or receipt.get('verification_status')!='verified'
                 or receipt.get('identity','bot')!='bot'):
             return
         root=Path(folder)
@@ -794,7 +812,8 @@ class Engine:
         if 'sender_class' in data:title+=' · '+data['sender_class']
         if event.get('thread_id'):title+=' · 话题 '+event['thread_id'][-8:]
         if data.get('final_truncated'):title+=' · 已截断'
-        body=title+'\n\n提问\n'+question+'\n\n工作助理\n'+answer+'\n'
+        heading='工作助理（回复未发出）' if failed else '工作助理'
+        body=title+'\n\n提问\n'+question+'\n\n'+heading+'\n'+answer+'\n'
         if data.get('escalation'):
             body+=escalation.history(data,escalation.owner_label(self.settings))
         private_write(root/name,body.encode())
@@ -837,95 +856,148 @@ class Engine:
             return False
         return messages.patch_not_sent(self.store,request,parent)
 
-    def retry_patch(self,record,kind):
-        """Spend at most one due attempt per poll. Only exhaustion permits fallback."""
-        counter=kind+'_patch_retries'
+    def send_preflight_failed(self,record,receipt,kind):
+        data=record['data']
+        intent=data.get(kind+'_intent')
+        if not intent or (receipt and (receipt.get('status')!='failed'
+                or receipt.get('verification_status')!='not_sent' or receipt.get('send_acknowledged'))):
+            return False
+        request='inbound:'+record['id']+':'+kind
+        if intent['request_id']!=request:return False
+        if kind=='escalation':
+            target=['open_id',intent['receive_id']]
+            expected=data['escalation_attempt']['text_hash']
+        else:
+            delivery=intent.get('delivery',{})
+            if (data['event']['chat_type']!='group' or not delivery.get('reply_to_message_id')
+                    or delivery.get('update_parent')):return False
+            target=['reply',data['event']['chat_id'],delivery['reply_to_message_id'],delivery['reply_in_thread']]
+            expected=data['final_text_hash']
+        row=messages._find(self.store,messages._action_id(request))
+        if not row:return False
+        action=row['data']
+        return (messages.send_preflight_failed(action) and action.get('request_id')==request
+                and action.get('identity','bot')=='bot' and action.get('text_sha256')==expected
+                and action.get('target_sha256')==digest(target)
+                and action.get('expected_sender_app_id') in (None,data['app_id']))
+
+    def retry_delivery(self,record,kind):
+        """Spend one due preflight retry per poll. The adapter checks again under lock."""
+        data=record['data']
+        intent=data[kind+'_intent']
+        patch=bool(intent.get('delivery',{}).get('update_parent'))
+        proven=self.patch_preflight_failed if patch else self.send_preflight_failed
+        counter=kind+('_patch_retries' if patch else '_send_retries')
         deadline=kind+'_retry_at'
         receipt=kind+'_receipt'
-        data=record['data']
         due=data.get(deadline)
         if due is not None and time.time()<due:
             return record,'waiting'
-        if not self.patch_preflight_failed(record,data.get(receipt) or {},kind):
+        if not proven(record,data.get(receipt) or {},kind):
             return record,'stop'
         used=data.get(counter,0)
-        if due is not None and used<len(PATCH_BACKOFF):
-            path=self.store.root/'inbound'/record['id']/(kind+'.json')
-            intent=data[kind+'_intent']
-            if (intent['msg_type']!='interactive' or path.is_symlink() or not path.is_file()
-                    or path.stat().st_size>messages.MAX_TEXT_BYTES or digest(path.read_bytes())!=intent['text_hash']
-                    or (kind=='final' and intent['text_hash']!=data['final_text_hash'])):
-                raise ProtocolError('changed PATCH artifact')
+        if due is not None and used<len(PREFLIGHT_BACKOFF):
+            suffix='.json' if intent['msg_type']=='interactive' else '.txt'
+            path=self.store.root/'inbound'/record['id']/(kind+suffix)
+            expected=(data['escalation_attempt'] if kind=='escalation' else intent)['text_hash']
+            try:
+                intact=(not path.is_symlink() and path.is_file() and path.stat().st_size<=messages.MAX_TEXT_BYTES
+                        and digest(path.read_bytes())==expected
+                        and (kind not in ('final','final-reply') or expected==data['final_text_hash']))
+            except OSError:
+                intact=False
+            if not intact:
+                # The prior preflight was unsent. Do not rebuild the bytes or
+                # let a damaged secondary artifact block an already sent answer.
+                record=self.save(record,**{kind+'_retry_error':'invalid_artifact',deadline:None})
+                return record,'stop' if patch else 'exhausted'
             used+=1
             # A crash may consume a slot, but cannot reset the retry limit.
             record=self.save(record,**{counter:used,deadline:None,receipt:{}})
             record=self._attempt_reply(record,kind,path)
-            if not self.patch_preflight_failed(record,record['data'][receipt],kind):
+            if not proven(record,record['data'][receipt],kind):
                 return record,'stop'
-        if used>=len(PATCH_BACKOFF):
+        if used>=len(PREFLIGHT_BACKOFF):
             return record,'exhausted'
-        return self.save(record,**{deadline:time.time()+PATCH_BACKOFF[used]}),'waiting'
+        return self.save(record,**{deadline:time.time()+PREFLIGHT_BACKOFF[used]}),'waiting'
 
     def conclude(self,record):
-        state='stop'
-        if record['data'].get('final_delivery',{}).get('update_parent'):
-            record,state=self.retry_patch(record,'final')
+        data=record['data']
+        if data.get('group_delivery_result'):
+            return self._finish_delivery(record,data['group_delivery_result'])
+        parent=data.get('final_delivery',{}).get('update_parent')
+        if parent:
+            record,state=self.retry_delivery(record,'final')
             if state=='waiting':return record
-        data=record['data']
-        receipt=data.get('final_receipt') or {}
-        if state=='exhausted':
-            record=self.save(record,final_fallback=True,final_patch_receipt=receipt,
-                             final_patch_delivery=data['final_delivery'],final_delivery=self._delivery(record,'final'))
-        data=record['data']
-        if data.get('final_fallback'):
-            if not data.get('final-reply_intent'):
-                path=self.store.root/'inbound'/record['id']/'final.json'
-                if path.is_symlink() or not path.is_file():raise ProtocolError('invalid fallback artifact')
-                raw=path.read_bytes()
-                if digest(raw)!=data.get('final_text_hash'):raise ProtocolError('changed fallback artifact')
-                record=self.reply(record,'final-reply',raw.decode(),'interactive',data['final_delivery'])
-            receipt=record['data'].get('final-reply_receipt',{'status':'outcome_unknown','verification_status':'unresolved'})
-            if record['data'].get('final_receipt')!=receipt:
-                record=self.save(record,final_receipt=receipt)
+            data=record['data']
+            if state=='exhausted':
+                try:
+                    safe=messages.recover_unsent_patch(self.store,data['final_intent']['request_id'],
+                                                       parent,data['final_text_hash'])
+                except (OSError,ValueError,sqlite3.Error):
+                    safe=False
+                if not safe:return self._finish_delivery(record,'final_unknown')
+                record=self.save(record,final_fallback=True,final_patch_receipt=data.get('final_receipt'),
+                                 final_patch_delivery=data['final_delivery'],final_delivery=self._delivery(record,'final'))
+                data=record['data']
+        kind='final-reply' if data.get('final_fallback') else 'final'
+        if kind=='final-reply' and not data.get('final-reply_intent'):
+            path=self.store.root/'inbound'/record['id']/'final.json'
+            if path.is_symlink() or not path.is_file():raise ProtocolError('invalid fallback artifact')
+            raw=path.read_bytes()
+            if digest(raw)!=data.get('final_text_hash'):raise ProtocolError('changed fallback artifact')
+            record=self.reply(record,kind,raw.decode(),'interactive',data['final_delivery'])
+        state='stop'
+        if not parent or kind=='final-reply':
+            record,state=self.retry_delivery(record,kind)
+            if state=='waiting':return record
+        receipt=record['data'].get(kind+'_receipt') or {'status':'outcome_unknown','verification_status':'unresolved'}
+        if record['data'].get('final_receipt')!=receipt:
+            record=self.save(record,final_receipt=receipt)
         verified=receipt.get('status')=='completed' and receipt.get('verification_status')=='verified'
+        if state=='exhausted':return self._finish_delivery(record,'final_failed')
         return self._finish_delivery(record,data['completion_status'] if verified else 'final_unknown')
 
     def plan_escalation(self,record,items):
-        """Reserve the hourly slot and both possible DM bodies with the group final."""
+        """Reserve the hourly slot and all DM variants with the group final."""
         at=now()
-        decision=escalation.decide(self.settings,items,self.records,at)
+        decision=escalation.decide(self.settings,items,self.records,at,record['data']['event']['sender_id'])
         plan={'escalation':decision}
         if not decision['forwarded']:return plan
         event=record['data']['event']
-        group=escalation.clean(self._group_title(event).partition(' · ')[2])
+        group=escalation.clean(self.settings.get('group_names',{}).get(event['chat_id'],''))
         place='群聊话题' if event.get('thread_id') else '群聊'
-        note=f"{group} · {place} · {self.event_time(event):%Y-%m-%d %H:%M}"
+        note=' · '.join(part for part in (group,place,self.event_time(event).strftime('%Y-%m-%d %H:%M')) if part)
         question=self._text(record)
         prefix=None
         if event.get('reply_to') or event.get('root_id'):
             prefix=escalation.related(event,self.store.records(messages.KIND))
         hashes={}
-        for variant in ('verified','unknown'):
-            card=escalation.dm_card(event,note,question,items,prefix,variant=='unknown',
-                                    record['data'].get('bot_reply')=='text',record['data']['mention_back'])
+        for variant in ('verified','unknown','failed'):
+            card=escalation.dm_card(event,note,question,items,prefix,variant,record['data']['mention_back'])
             raw=_reply_bytes(card,'interactive')
             path=self.store.root/'inbound'/record['id']/('escalation-'+variant+'.json')
-            private_write(path,raw)
+            private_write(path,raw,replace=not record['data'].get('final_text_hash'))
             hashes[variant]=digest(raw)
         plan['escalation_intent']={'request_id':'inbound:'+record['id']+':escalation','at':at,
                                    'receive_id_type':'open_id','receive_id':decision['owner_open_id'],
                                    'msg_type':'interactive','hashes':hashes}
         return plan
 
-    def forward_escalation(self,record,unknown):
+    def forward_escalation(self,record,status):
         data=record['data']
         if not data.get('escalation',{}).get('forwarded') or data.get('escalation_receipt'):
             return record
         unresolved={'status':'outcome_unknown','verification_status':'unresolved'}
         if data.get('escalation_attempt'):
+            # An interrupted save can leave only the shared preflight receipt.
+            if self.send_preflight_failed(record,{},'escalation'):
+                action=messages._find(self.store,messages._action_id(data['escalation_intent']['request_id']))
+                return self.save(record,escalation_receipt=messages._receipt(action))
             return self.save(record,escalation_receipt=unresolved)
         intent=data['escalation_intent']
-        variant='unknown' if unknown else 'verified'
+        variant={'final_unknown':'unknown','final_failed':'failed'}.get(status,'verified')
+        if variant not in intent['hashes']:variant='unknown'  # Older frozen plans have two variants.
         folder=self.store.root/'inbound'/record['id']
         source=folder/('escalation-'+variant+'.json')
         path=folder/'escalation.json'
@@ -939,28 +1011,25 @@ class Engine:
         except (OSError,ValueError):
             return self.save(record,escalation_receipt={'status':'failed','verification_status':'not_sent',
                                                         'error':'invalid escalation artifact'})
-        # The reservation precedes the group send. Only this durable attempt
-        # crosses the DM send boundary, and it must never be repeated.
+        # Freeze one variant before dispatch. Only its proven-unsent preflight
+        # can be resumed, never a second DM POST.
         record=self.save(record,escalation_attempt={'at':now(),'variant':variant,'text_hash':digest(raw)})
-        try:
-            receipt=self.sender(intent['request_id'],intent['receive_id'],str(path))
-            if type(receipt) is not dict:receipt=unresolved
-        except BaseException as exc:
-            if (isinstance(exc,messages.MessageError)
-                    and messages._find(self.store,messages._action_id(intent['request_id'])) is None):
-                unresolved={'status':'failed','verification_status':'not_sent'}
-            record=self.save(record,escalation_receipt=unresolved)
-            if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
-            return record
-        return self.save(record,escalation_receipt=receipt)
+        return self._attempt_reply(record,'escalation',path)
 
     def _finish_delivery(self,record,status):
         unknown=status=='final_unknown'
-        record=self.forward_escalation(record,unknown)
+        # Secondary retries cannot revisit the group send or change the DM wording.
+        data=record['data']
+        if not data.get('group_delivery_result') and (data.get('escalation_intent') or status=='final_failed'):
+            record=self.save(record,group_delivery_result=status)
+        record=self.forward_escalation(record,status)
+        if record['data'].get('escalation_attempt'):
+            record,state=self.retry_delivery(record,'escalation')
+            if state=='waiting':return record
         try:
-            record=self.mark_replied(record,unknown)
+            if status!='final_failed':record=self.mark_replied(record,unknown)
             if not unknown and record['data'].get('done_intent'):
-                record,state=self.retry_patch(record,'done')
+                record,state=self.retry_delivery(record,'done')
                 if state=='waiting':return record
         except (OSError,ValueError) as exc:
             record=self.save(self.store.get(record['id']),done_error=type(exc).__name__)
@@ -1213,7 +1282,8 @@ class Engine:
                     raise ProtocolError('planned final artifact changed')
                 return self._frozen_final(record,path.read_bytes().decode('utf-8'),msg_type,data['completion_status'],
                                           delivery=data.get('final_delivery',{}),truncated=data.get('final_truncated',False))
-            if not data.get('final_receipt') and not data.get('final_delivery',{}).get('update_parent'):
+            if (not data.get('final_receipt') and not data.get('final_delivery',{}).get('update_parent')
+                    and not self.send_preflight_failed(record,{},'final')):
                 record=self.save(record,error='interrupted_final_intent; inspect outgoing request, never resend')
             return self.conclude(record)
         if status=='gpt_done':

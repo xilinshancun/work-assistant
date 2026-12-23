@@ -373,6 +373,27 @@ class LarkCLITests(Base):
         self.assertEqual(calls, ["config"]*3 + ["GET"]*3 + ["PATCH"])
         self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0]>=1], [1,3,1,3])
 
+    def test_expiry_before_post_keeps_authenticated_client(self):
+        with patch("work_assistant.lark_cli.time.monotonic", return_value=1000) as clock:
+            client = LarkCLI(self.settings)
+            client.authenticate()
+            clock.return_value += 601
+            client.request("POST", "/im/v1/messages", {"content":"fixture"})
+        self.assertEqual([c["args"][2:4] for c in self.calls()],
+                         [["config","show"], ["api","GET"], ["api","POST"]])
+
+    def test_config_replacement_invalidates_cached_app(self):
+        config = self.directory / "config.json"
+        config.write_text("first")
+        LarkCLI(self.settings).authenticate()
+        self.mode(app="cli_other")
+        replacement = self.directory / "new"
+        replacement.write_text("other")
+        replacement.replace(config)
+        with self.assertRaises(APIError):
+            LarkCLI(self.settings).authenticate()
+        self.assertEqual(len(self.calls()), 3)
+
     def test_auth_cache_expires_and_is_bound_to_profile_directory_app_and_binary(self):
         calls = []
         app = self.settings["expected_app_id"]
@@ -389,12 +410,23 @@ class LarkCLITests(Base):
             self.assertEqual(len(calls), 2)
             clock.return_value = 1600
             first.authenticate()
+            self.assertEqual(len(calls), 2)
+            LarkCLI(self.settings, process).authenticate()
             self.assertEqual(len(calls), 4)
             for change in (dict(cli_profile="alternate"),dict(cli_config_dir=str(self.directory/"other")),
-                           dict(cli_argv=["different"]),dict(expected_app_id="cli_alternate")):
+                           dict(expected_app_id="cli_alternate")):
                 app = change.get("expected_app_id",self.settings["expected_app_id"])
                 LarkCLI(dict(self.settings,**change), process).authenticate()
-            self.assertEqual(len(calls), 12)
+            self.assertEqual(len(calls), 10)
+            app = self.settings["expected_app_id"]
+            for name in ("one","two"):
+                directory = self.directory / name
+                directory.mkdir()
+                binary = directory / "fixture-cli"
+                binary.touch(mode=0o700)
+                with patch.dict(os.environ, PATH=str(directory)):
+                    LarkCLI(dict(self.settings, cli_argv=[binary.name]), process).authenticate()
+            self.assertEqual(len(calls), 14)
 
     def test_failed_auth_is_not_cached_and_ambiguous_post_is_not_retried(self):
         calls = []

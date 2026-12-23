@@ -168,15 +168,23 @@ class LarkCLI(Feishu):
                 time.sleep(delay)
 
     def authenticate(self, *, remaining=None):
+        # Never cross a write-ahead intent to refresh an already checked client.
+        if self.authenticated:
+            return
+        config = os.path.realpath(os.path.join(self.settings["cli_config_dir"], "config.json"))
+        try:
+            info = os.stat(config)
+            version = (info.st_mtime_ns, info.st_size, info.st_ino)
+        except FileNotFoundError:
+            version = None
         binary = shutil.which(self.argv[0], path=self.environment.get("PATH"))
-        key = (os.getpid(), self.settings["cli_config_dir"], self.settings.get("cli_profile"),
+        key = (os.getpid(), self.settings["cli_config_dir"], config, version, self.settings.get("cli_profile"),
                self.app_id(), tuple(self.argv), os.path.realpath(binary) if binary else None)
         runner = getattr(self.process, "__wrapped__", self.process)
         try:
             cache = _AUTH_CACHE.setdefault(runner, {})
         except TypeError:  # Some injected callables cannot be weakly referenced.
             cache = {}
-        self.authenticated = False
         if cache.get(key, 0) <= time.monotonic():
             cache.pop(key, None)
             try:

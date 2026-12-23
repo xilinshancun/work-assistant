@@ -42,10 +42,11 @@ workflow can publish; normal test CI never uploads to a registry.
   and keep listening.
 - Accept image messages and images in posts. Flag unreadable images in replies.
 - Mention the asker in group and topic replies. Set `group_mention_back=false`
-  to opt out.
+  to omit mentions of human askers. Bot text replies always mention the bot.
 - Send bot askers one new quoted text reply with a mention. Bots subscribed
   to mentions miss card updates. People still get an updated card. The
   consecutive bot limit stops reply loops before another mention is sent.
+  Set `group_ack_policy=none` to skip the initial reaction.
 - Verify text mentions by matching each GET key to its expected open ID.
 - Default `group_ack_policy` to `card`. Set it to `thread` to keep the previous
   topic acknowledgement. Group answers to people always use cards.
@@ -53,9 +54,22 @@ workflow can publish; normal test CI never uploads to a registry.
   to keep separate text acknowledgements for deep tasks.
 - Replace the verified progress card with the answer by default. Choose
   `group_final_delivery=new_message` for a separate group reply.
-- Retry a failed progress-card preflight before sending a separate answer.
-  Mark the original card “已回复” when the separate answer is verified.
-  Uncertain writes are never retried.
+- Retry only the final and “已回复” PATCH preflights when the journal proves
+  the update never started. Progress ticks keep their original schedule.
+- Retry proven-unsent group replies, including bot text, and owner DMs
+  after 2, 5 and 10 seconds. An uncertain write is never repeated.
+- Limit each sender to half the hourly forwarding cap, rounded down with
+  a minimum of one when forwarding is enabled. The global cap still applies.
+- Retry bot CLI authentication reads after 1 and 3 seconds and reuse successful
+  checks in the same process for 10 minutes. Authentication stays before
+  the write intent even if the cache expires.
+- Cap Paseo tool-log reads at the shorter of `thinking_tick_timeout_s` and
+  the CLI timeout.
+- Let in-flight events finish or resolve them before upgrading or rolling
+  back. Add `timezone` when deploying support for it. Before rolling back to
+  `13fe2ae` or earlier, remove `owner_escalation` and
+  `owner_escalation_max_per_hour`. For `2960f08` or earlier, also remove
+  `timezone`.
 - Show recent steps and elapsed time on progress cards. Long tasks switch to
   less frequent updates.
 - Accept deep answers up to 20,000 characters and flag shortened replies.

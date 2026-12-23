@@ -319,6 +319,21 @@ def _readback(store, record, client, persist=True):
     return record
 
 
+AUTH_NOT_SENT = "authentication_failed_before_send; no message request started"
+SOURCE_NOT_SENT = "reply_source_preflight_failed; no reply request started"
+
+
+def send_preflight_failed(data):
+    """Only these two failures precede the durable sending state."""
+    reply = bool(data.get("reply_to_message_id"))
+    return (data.get("operation", "send") == "send" and data.get("status") == "failed"
+            and data.get("verification_status") == "not_sent" and data.get("send_acknowledged") is False
+            and data.get("message_id") is None and data.get("pending") is None
+            and not data.get("resolution") and not data.get("update_parent")
+            and (data.get("error") == AUTH_NOT_SENT or (reply and data.get("error") == SOURCE_NOT_SENT))
+            and (reply or data.get("expected_sender_app_id") is None))
+
+
 def send(store, settings, request_id, receive_id_type, receive_id, text_file, confirm=False,
          transport=http, base=BASE, process=None, card_file=None, identity="bot",
          reply_to_message_id=None, reply_in_thread=False, retry_preflight=False, reason=None, expected_thread_id=None):
@@ -381,15 +396,10 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
             raise MessageError("retry-preflight requires the original failed action")
         if retrying:
             data = record["data"]
-            if (data.get("status") != "failed" or data.get("verification_status") != "not_sent"
-                    or data.get("error") != "authentication_failed_before_send; no message request started"
-                    or data.get("message_id") is not None or data.get("send_acknowledged") is not False
-                    or data.get("expected_sender_app_id") is not None
-                    or data.get("pending") or data.get("resolution") or data.get("update_parent")
-                    or reply_to_message_id is not None or reply_in_thread
+            if (not send_preflight_failed(data)
                     or data.get("uuid") != str(uuid.uuid5(uuid.NAMESPACE_URL, "wa.outgoing-message:" + request_id))
                     or data.get("receive_id") != receive_id or data.get("receive_id_type") != receive_id_type):
-                raise MessageError("retry-preflight requires an unchanged send that failed authentication before sending")
+                raise MessageError("retry-preflight requires an unchanged send that failed before POST")
             source = Path(data["source_artifact"])
             if source != store.root / "messages" / (ident + ".txt") or source.resolve() != source:
                 raise MessageError("private source path changed")
@@ -421,7 +431,7 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
             with store.transaction():
                 store.record("message_preflight_retry", {"action_id": ident, "reason": reason,
                              "requested_at": now(), "prior_state": record["data"]})
-                store.update_record(ident, dict(record["data"], status="preparing", verification_status="not_sent"))
+                store.update_record(ident, dict(record["data"], status="preparing", verification_status="not_sent", error=None))
             record = store.get(ident)
         else:
             artifact = _persist_text(store, ident, raw)
@@ -440,11 +450,13 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
         try:
             client = _client(settings, identity, transport, base, process)
             app_id = _id(client.app_id(), "application ID", "cli_")
+            if retrying and record["data"].get("expected_sender_app_id") not in (None, app_id):
+                raise MessageError("retry requires the original application")
             client.authenticate()  # All authentication occurs before write-ahead message intent.
             record = _save(store, record, expected_sender_app_id=app_id)
         except BaseException as exc:
             record = _save(store, record, status="failed", verification_status="not_sent",
-                           error="authentication_failed_before_send; no message request started")
+                           error=AUTH_NOT_SENT)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             return _receipt(record)
@@ -454,7 +466,7 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
                 record = _save(store, record, reply_source=source)
             except BaseException as exc:
                 record = _save(store, record, status="failed", verification_status="not_sent",
-                               error="reply_source_preflight_failed; no reply request started")
+                               error=SOURCE_NOT_SENT)
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise
                 return _receipt(record)
@@ -511,6 +523,26 @@ def patch_not_sent(store, request_id, parent):
             and data.get("update_parent") == parent and data.get("send_acknowledged") is False
             and data.get("pending") is None and (data.get("status") == "preparing" or
                  (data.get("status") == "failed" and data.get("verification_status") == "not_updated")))
+
+
+def recover_unsent_patch(store, request_id, parent, text_hash):
+    """Release a preparing update under the request and remote message locks."""
+    ident = _action_id(request_id)
+    row = _find(store, ident)
+    resources = ["message:" + digest(request_id)]
+    if row:
+        resources += _remote_resources(row["data"])
+    with store.inspection_lock(resources):
+        if not patch_not_sent(store, request_id, parent):
+            return False
+        current = _find(store, ident)
+        if not current:
+            return True
+        if (not row or current["data"].get("text_sha256") != text_hash
+                or _remote_resources(current["data"]) != _remote_resources(row["data"])):
+            return False
+        result = _recover(store, current)["data"]
+        return result["status"] == "failed" and result["verification_status"] == "not_updated"
 
 
 def update_card(store, settings, action_id, request_id, card_file, confirm=False,

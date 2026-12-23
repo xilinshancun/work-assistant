@@ -9,6 +9,7 @@ import test_messages
 from test_message_cards import CARD
 from test_reply_messages import project_mentions
 from work_assistant import messages
+from work_assistant.process import ProcessResult
 from work_assistant.feishu import APIError, AmbiguousError
 from work_assistant.message_cards import card_projection
 from work_assistant.util import dumps, digest
@@ -74,6 +75,30 @@ class UpdateCardTests(unittest.TestCase):
         self.get_changes = dict(body=dict(content=dumps(self.changed)),mentions=None)
         check = messages.inspect(self.store,self.settings,result['action_id'],transport=self.http)
         self.assertFalse(check['checks']['content'])
+
+    def test_expiry_after_update_intent_skips_reauthentication(self):
+        self.prepare()
+        calls = []
+        def process(argv, stdin, **kw):
+            if argv[-2:] == ["config","show"]:
+                calls.append("config")
+                return ProcessResult(dumps(dict(appId="cli_fixture",brand="feishu")))
+            method, path = argv[2:4]
+            calls.append(method)
+            if path.endswith("/bot/v3/info"):
+                data = {}
+            else:
+                data = self.http(method,path,json.loads(stdin) if stdin else None)["data"]
+            return ProcessResult(dumps(dict(ok=True,identity="bot",data=data)))
+        def clock():
+            return 2000 if self.store.records("message_update_intent") else 1000
+        cfg = dict(self.settings,transport="lark_cli",cli_argv=["fixture-cli"],cli_config_dir=str(self.root),
+                   expected_app_id="cli_fixture")
+        with patch("work_assistant.lark_cli.time.monotonic",side_effect=clock):
+            result = messages.update_card(self.store,cfg,self.original["action_id"],"patch-expiry",
+                                          self.card_file,confirm=True,process=process)
+        self.assertEqual(result["verification_status"],"verified")
+        self.assertEqual(calls, ["config","GET","GET","PATCH","GET"])
 
     def test_preflight_resume_rechecks_frozen_hash_and_update_boundary_under_lock(self):
         self.prepare()

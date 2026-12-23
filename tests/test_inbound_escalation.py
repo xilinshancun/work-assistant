@@ -25,14 +25,36 @@ class Blocks(unittest.TestCase):
     def test_prompt(self):
         for settings, label in [({},'负责人'),({'guest_owner_label':'Alex'},'Alex')]:
             prompt = guest.system_prompt(settings)
-            for part in ('不得代','同意','接受','承诺','答应','全部作为实现要求','照你说的做','列为待确认事项',label+'确认','不要 @ 任何人','不承诺回复时间','5 项','60 字','\n<<待确认>>\n','\n<</待确认>>'):
+            for part in ('不得代','同意','接受','承诺','答应','全部作为实现要求','照你说的做','列为待确认事项',guest.join_label(label,'确认'),'不要提及或 @ 任何人','不要说已转达或已通知谁','待确认区块之后不要再写任何内容','不承诺回复时间','5 项','60 字','\n<<待确认>>\n','\n<</待确认>>'):
                 self.assertIn(part,prompt)
 
     def test_only_final_block_and_item_bounds(self):
         text = '说明\r\n<<待确认>>\r\n- A   B\n• A\tB\n* C\n1. D\n1、E\n（1）'+ '长'*90 +'\n\n6) F\n<</待确认>>\n  '
-        self.assertEqual(esc.parse(text),('说明',['A B','C','D','E','长'*80],False))
+        self.assertEqual(esc.parse(text),('说明',['A B','C','D','E','长'*79+'…'],False))
         self.assertEqual(esc.parse('说明\n<<待确认>>\n- \n\n<</待确认>>'),('说明',[],False))
         self.assertEqual(esc.parse(' 原文 \r\n'),(' 原文 \r\n',[],False))
+
+    def test_clean_preserves_terms_and_deduplicates_before_hiding(self):
+        text='AK/SK 读/写 12/30 Node.js README.md v2.0'
+        self.assertEqual(esc.clean(text),text)
+        for token in ('docs/a.md','https://x','~/x','/x','./x','../x','C:/x','www.example.invalid',r'x\y'):
+            self.assertEqual(esc.clean(token),'[已隐藏]')
+        block='<<待确认>>\ndocs/a.md\ndocs/b.md\ndocs/b.md\n读/写\n<</待确认>>'
+        self.assertEqual(esc.parse(block)[1],['[已隐藏]','[已隐藏]','读/写'])
+
+    def test_list_marks_preserve_numbers_and_emphasis(self):
+        for text in ('12.31 前给出密钥','12.31前确认','2.0 是否上线','3.0版本是否发布',
+                     '3、5 两项需要审批','-20% 预算','*重要* 是否同意','12/30'):
+            with self.subTest(text=text):
+                self.assertEqual(esc.parse('<<待确认>>\n'+text+'\n<</待确认>>')[1],[text])
+        self.assertEqual(esc.parse('<<待确认>>\n1. 12.31前确认\n- * 保留\n<</待确认>>')[1],
+                         ['12.31前确认','* 保留'])
+
+    def test_marker_whitespace_and_trailing_body(self):
+        for space in (' ', '\u3000'):
+            text='正文\n'+space+'<<待确认>>'+space+'\n事项\n<</待确认>>'+space+'\n补充'
+            self.assertEqual(esc.parse(text),('正文\n补充',['事项'],False))
+        self.assertEqual(esc.parse(ANSWER+' trailing')[0],'正文\ntrailing')
 
     def test_multiple_mentions_bound_by_key_not_position(self):
         card = json.loads(inbound.Engine.card('Title',None,'text',mention='ou_guest1',
@@ -66,7 +88,7 @@ class Forwarding(unittest.TestCase):
     def question(self,i=0,**changes):
         fields = dict(ext.GROUP,message_id=mid(i),sender_id='ou_guest1')
         fields.update(changes)
-        return self.accept(**fields)
+        return self.engine.save(self.accept(**fields),guest_prompt_version=2)
 
     def test_presentation_settings_validated_and_hash_stable(self):
         old = inbound.settings_hash(self.engine.settings)
@@ -96,7 +118,7 @@ class Forwarding(unittest.TestCase):
         self.assertEqual([target for _,target,_ in self.replies],['oc_fixture','oc_fixture','ou_owner'])
         final=self.replies[1][2]
         self.assertEqual(targets(final),['ou_guest1','ou_owner'])
-        self.assertIn('以下几项已转给Alex确认：',final)
+        self.assertIn('以下几项已转给 Alex 确认：',final)
         self.assertNotIn(esc.OPEN,final)
         req,_,raw=self.replies[-1]
         self.assertEqual(req,'inbound:'+r['id']+':escalation')
@@ -106,7 +128,7 @@ class Forwarding(unittest.TestCase):
         self.assertIn('示例群 · 群聊话题 · '+self.engine.event_time(data['event']).strftime('%Y-%m-%d %H:%M'),raw)
         self.assertIn('提问方：群成员',raw)
         self.assertIn('已在原话题回复',raw)
-        self.assertEqual(card['elements'][3]['text']['content'],'原话：问题'+'长'*298)
+        self.assertEqual(card['elements'][3]['text']['content'],'原话：问题'+'长'*297+'…')
         button=card['elements'][-1]['actions'][0]
         self.assertEqual(button['url'],'https://applink.feishu.cn/client/chat/open?openChatId=oc_fixture')
         self.assertEqual(card_projection(card)['elements'][-1],[dict(tag='button',type='primary',text='打开群聊')])
@@ -141,14 +163,102 @@ class Forwarding(unittest.TestCase):
         self.assertEqual(len(self.replies),2)
 
     def test_malformed_markers_never_forward_or_display(self):
-        for i,text in enumerate([ANSWER+' trailing',ANSWER+'\nmore',ANSWER+'\n'+ANSWER,
+        for i,text in enumerate(['正文\n《待 确 认》',ANSWER+'\n< 待 确认 >',ANSWER+'\n'+ANSWER,
                                  'intro\n<<待确认>>\nitem','inline <<待确认>>','<</待确认>>\ntext']):
             with self.subTest(i=i):
                 done=self.engine.final(self.question(i),text)
-                self.assertEqual(done['data']['escalation_parse'],'malformed')
+                self.assertEqual(done['data']['escalation_parse'],'malformed_marker')
                 self.assertNotIn('escalation',done['data'])
-                self.assertNotIn('<<',self.replies[-1][2])
+                self.assertNotIn('待',self.replies[-1][2])
         self.assertEqual(len(self.replies),6)
+
+    def test_all_hidden_skipped_and_config_cleaned_once(self):
+        self.options.update(guest_owner_label='~/x',guest_card_note='说明 docs/a.md')
+        self.engine=self.new_engine()
+        self.assertEqual(esc.owner_label(self.engine.settings),'负责人')
+        for i,answer in enumerate(('正文','正文\n<<待确认>>\n~/x\ndocs/a.md\n<</待确认>>',ANSWER)):
+            done=self.engine.final(self.question(i),answer)
+            card=(self.store.root/'inbound'/done['id']/'final.json').read_text()
+            self.assertIn('说明 [已隐藏]',card)
+            if i==1:
+                self.assertEqual(done['data']['escalation_parse'],'all_hidden')
+                self.assertNotIn('escalation',done['data'])
+        self.assertEqual(len(self.replies),4)
+
+    def test_inbound_parent_never_shows_internal_session(self):
+        earlier=self.question()
+        self.store.record(messages.KIND,dict(message_id=mid(20),request_id='inbound:'+earlier['id']+':final'))
+        self.engine.final(self.question(1,reply_to=mid(20),thread_id='omt_topic',sender_type='bot'),ANSWER)
+        dm=self.replies[-1][2]
+        self.assertNotIn('相关会话',dm)
+        self.assertNotIn('inbound_',dm)
+        self.assertNotIn(earlier['id'][8:],dm)
+
+    def test_items_only_use_neutral_body_and_no_chat_suffix(self):
+        self.engine.final(self.question(content='问'*305),'<<待确认>>\n'+'长'*82+'\n<</待确认>>')
+        self.assertIn('以下几项需要确认。',self.replies[0][2])
+        self.assertIn('长'*79+'…',self.replies[0][2])
+        dm=parse_card(self.replies[1][2])
+        self.assertTrue(dm['elements'][0]['elements'][0]['content'].startswith('群聊 · '))
+        self.assertNotIn('ixture',dm['elements'][0]['elements'][0]['content'])
+        self.assertIn('已在群里回复并提到了对方和你。',self.replies[1][2])
+        self.assertIn('问'*299+'…',self.replies[1][2])
+
+    def test_pre_freeze_dm_plan_replaced_after_timezone_change(self):
+        self.options['timezone']='UTC'
+        self.engine=self.new_engine()
+        r=self.engine.freeze_mention(self.question())
+        with patch.object(self.engine,'_frozen_final',side_effect=KeyboardInterrupt),self.assertRaises(KeyboardInterrupt):
+            self.engine.final(r,ANSWER)
+        artifact=self.store.root/'inbound'/r['id']/'escalation-verified.json'
+        before=artifact.read_bytes()
+        self.options['timezone']='Asia/Shanghai'
+        done=self.new_engine().final(self.store.get(r['id']),ANSWER)
+        self.assertEqual(done['data']['status'],'completed')
+        self.assertNotEqual(before,artifact.read_bytes())
+        self.assertEqual(artifact.stat().st_mode & 0o777,0o600)
+        self.assertIn('正文',self.replies[0][2])
+        self.assertEqual(self.replies[1][2].encode(),artifact.read_bytes())
+
+    def test_legacy_guest_text_and_new_run_version(self):
+        r=self.accept(**ext.GROUP,message_id=mid(0),sender_id='ou_guest1')
+        done=self.engine.final(r,ANSWER)
+        self.assertNotIn('escalation',done['data'])
+        self.assertIn(esc.OPEN,self.replies[0][2])
+        self.fake_runner()
+        running=self.engine.advance(self.accept(**ext.GROUP,message_id=mid(1),sender_id='ou_guest1'))
+        self.assertEqual(running['data']['guest_prompt_version'],2)
+
+    def test_bot_text_mention_cannot_be_disabled(self):
+        self.options['group_mention_back']=False
+        self.engine=self.new_engine()
+        self.engine.final(self.question(sender_type='bot'),'答复')
+        self.assertEqual(self.replies[0][2],'<at user_id="ou_guest1"></at> 答复')
+
+    def test_bot_ack_none_still_quotes_and_mentions(self):
+        self.options['group_ack_policy']='none'
+        self.engine=self.new_engine()
+        reactions=[]
+        self.engine.reactor=lambda *args:reactions.append(args)
+        r=self.engine.acknowledge(self.question(sender_type='bot'))
+        self.assertEqual(reactions,[])
+        self.assertNotIn('ack_reaction_intent',r['data'])
+        done=self.engine.final(r,'答复')
+        self.assertEqual(done['data']['final_delivery']['reply_to_message_id'],mid(0))
+        self.assertEqual(self.replies[0][2],'<at user_id="ou_guest1"></at> 答复')
+
+    def test_patch_attempt_log_only_records_exception_class(self):
+        r=self.engine.acknowledge(self.question())
+        def send(request,chat,path):
+            if request.endswith(':final'):raise OSError('sensitive fixture')
+            if request.endswith(':done'):raise inbound.ProtocolError('sensitive fixture')
+            return self.sender(request,chat,path)
+        self.engine.sender=send
+        done=drain_retries(self.engine,self.engine.final(r,'答复'))
+        attempts=done['data']['patch_attempts']
+        self.assertEqual([(a['kind'],a['error_type']) for a in attempts],
+                         [('final','OSError')]*4+[('done','ProtocolError')]*4)
+        self.assertNotIn('sensitive fixture',dumps(done['data']))
 
     def test_untrusted_fields_cannot_supply_targets_links_or_paths(self):
         hostile='<at id=ou_other></at> @other https://example.invalid/private /tmp/private ../private C:\\private'
@@ -186,9 +296,26 @@ class Forwarding(unittest.TestCase):
         third=self.engine.final(self.question(2,chat_id='oc_other'),ANSWER)
         self.assertTrue(third['data']['escalation']['forwarded'])
 
+    def test_sender_share_leaves_capacity_for_others(self):
+        for i in range(4):
+            done=self.engine.final(self.question(i),ANSWER)
+            self.assertEqual(done['data']['escalation']['forwarded'],i<3)
+        other=self.engine.final(self.question(4,sender_id='ou_other'),ANSWER)
+        self.assertTrue(other['data']['escalation']['forwarded'])
+
+    def test_dm_guard_rejection_without_action_is_not_sent(self):
+        def send(request,target,path):
+            if request.endswith(':escalation'):
+                raise inbound.ProtocolError('guard')
+            return self.sender(request,target,path)
+        self.engine.sender=send
+        done=self.engine.final(self.question(),ANSWER)
+        self.assertEqual(done['data']['escalation_receipt']['verification_status'],'not_sent')
+        self.assertIn('私信失败',esc.history(done['data'],'负责人'))
+
     def test_default_cap_is_six(self):
         for i in range(7):
-            done=self.engine.final(self.question(i),ANSWER)
+            done=self.engine.final(self.question(i,sender_id='ou_other' if i%2 else 'ou_guest1'),ANSWER)
             self.assertEqual(done['data']['escalation']['forwarded'],i<6)
         self.assertEqual(len(self.replies),13)
 
@@ -355,7 +482,10 @@ class Forwarding(unittest.TestCase):
                 self.assertEqual(r['data']['mention_back'],'ou_guest1')
                 self.assertNotIn('thinking_intent',r['data'])
                 self.assertEqual(len(self.replies),i)
-                self.assertEqual(self.engine.tick(r),r)
+                # Even a stray progress head, due now, cannot turn bot text into a PATCH.
+                live=dict(r,data=dict(r['data'],progress_head='synthetic',progress_seq=0,
+                                progress_at='2000-01-01T00:00:00+00:00',thinking_intent={'at':inbound.now()}))
+                self.assertEqual(self.engine.tick(live),live)
                 path=Path(r['data']['guest_run_dir'])/'stdout'
                 answer='答复 @else <at user_id="ou_other"></at>\nFixture signature'
                 path.write_text(dumps(dict(type='result',subtype='success',result=answer)))
@@ -382,7 +512,7 @@ class Forwarding(unittest.TestCase):
         self.assertEqual(done['data']['status'],'completed')
         self.assertEqual(self.replies[0][2],'<at user_id="ou_guest1"></at> 正文\n\n以下几项已转给 '
                          '<at user_id="ou_owner"></at> 确认：\n1. 审批日期\n2. 指定人选')
-        self.assertIn('已在原话题回复并 ＠ 了对方。',self.replies[1][2])
+        self.assertIn('已在原话题回复并提到了对方和你。',self.replies[1][2])
         exported=next(history.iterdir()).read_text()
         self.assertNotIn('<at',exported)
         self.assertEqual(exported.count('审批日期'),1)

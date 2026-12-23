@@ -101,7 +101,9 @@ The listener rejects
 
 All three optional fields accept printable strings of up to 32 characters
 after trimming spaces. Line breaks, `<` and `>` are forbidden. Keep actual
-values in private configuration. These fields grant no access.
+values in private configuration. At load time the listener masks links and
+paths in the note and uses “负责人” if cleaning would change the owner label.
+These fields grant no access.
 
 **Decisions for the owner.** A guest answer can flag parts that only the
 owner can approve, supply or carry out. The guest prompt tells the assistant
@@ -114,19 +116,28 @@ notifies a person when a PATCH adds a mention remains unverified. The DM
 provides a separate notification channel.
 
 The DM includes the group, message time, asker role, up to 300 characters
-of the question, the items and an “打开群聊” button. It flags an unconfirmed
-group send. An unambiguous parent or root match in the local outgoing
-journal can add a session prefix. The button opens the source group.
+of the question, the items and an “打开群聊” button. The listener waits for
+the group delivery result before sending the DM. The DM distinguishes a
+verified reply, a reply that never went out and a reply with unknown delivery.
+If the reply never went out, it asks the owner to respond directly.
+An unambiguous parent or root match in the local outgoing journal can add
+a session prefix. Internal inbound records are excluded. The button opens
+the source group.
 
 - `owner_escalation` defaults to `true`. The listener takes the owner mention
   and DM recipient only from the trusted `owner_open_id`. The display label
-  defaults to “负责人”. `group_mention_back` controls only the asker mention.
+  defaults to “负责人”. `group_mention_back` controls the mention of a human asker.
 - `owner_escalation_max_per_hour` defaults to 6 across all groups and topics.
   Each frozen forwarding intent counts for one hour, even if delivery fails
-  or remains unknown. Set the cap to zero or the switch to `false` to keep
+  or remains unknown. Each sender can use up to `max(1, cap // 2)` slots
+  in that hour, subject to the global cap. At the default limit, one sender
+  can use three slots. Set the cap to zero or the switch to `false` to keep
   the list in the group without mentioning or messaging the owner.
-- The listener reads only a final block in the guest model's answer. It
-  displays up to five items as plain text. Treat them as model suggestions.
+- The listener parses one decision block from guest runs started with
+  `guest_prompt_version` 2 or later. It keeps any text after the block in
+  the answer. Malformed markers or a fully hidden list disable forwarding.
+  Older runs keep their original text. The listener displays up to five
+  items as plain text. Treat them as model suggestions.
   They cannot select recipients, authorize work or launch a task. The
   guest keeps read-only access.
 
@@ -264,7 +275,9 @@ For a searchable copy, set `group_history_dir` to a private directory you own
 (mode 0700), outside the source repository. Each verified group reply produces
 one 0600 text file with the sender class, question and displayed answer, including
 guest exchanges. The export omits the mention and marks shortened answers
-with “已截断”. It excludes DMs and notices.
+with “已截断”. If the listener exhausts the preflight retries for a separate
+reply, the file labels the draft “回复未发出”. The export excludes DMs and
+notices.
 A local file error cannot trigger a second send. Keep the original journal for
 delivery status and recovery.
 
@@ -372,9 +385,11 @@ filenames and headers, and Paseo workspace names. It excludes `timezone`
 from the settings hash, so changing it lets pending work continue and
 leaves frozen replies intact.
 
-**Upgrade and rollback.** Earlier versions included an explicit `timezone`
-in the hash. Add the key in the same restart that deploys this version.
-Remove it before rolling back to code from before round 12.
+**Upgrade and rollback.** Let in-flight records finish or resolve them
+before switching versions. Add `timezone` in the same restart that deploys
+support for it. Before rolling back to `13fe2ae` or earlier, remove
+`owner_escalation` and `owner_escalation_max_per_hour`. For `2960f08` or
+earlier, also remove `timezone`.
 
 When DSH runs, it returns only `wa.inbound.v1` with exact `schema,decision,answer,confidence,reason`
 fields. Tool use, malformed JSON, nonfinite/low confidence or failure escalates.
@@ -481,8 +496,10 @@ permissions, final formatting, delegation or message delivery in your tenant.
 Quick and deep answers for the owner use the shared display-only card format.
 Each card has a blue “快速回答” / “深度分析” header, a small gray status note,
 a divider and the answer in `plain_text` (Markdown symbols are not interpreted).
-The listener fits each owner or guest answer into 4,500 characters and a
-16 KiB UTF-8 card, leaving room for the header, mention and notes. When
+The listener limits the answer body to 4,500 characters and the entire
+UTF-8 payload to 16 KiB. It reserves space for mentions, the header and
+notes where applicable, and the entire decision list. Only the body can be
+shortened to fit. When
 shortening an answer, it prefers the last paragraph break that keeps at
 least 2,250 characters, then the last line break meeting that threshold.
 Otherwise it cuts at the limit. The note adds “内容较长，已截断”.
@@ -502,8 +519,10 @@ open ID. It escapes mentions in model output. DMs contain no mentions.
   the progress card. Whether a PATCH notifies that person again is unverified.
 - Bots subscribed only to mentions need a new message that mentions them.
   Card updates produce no new message event. For new bot or app questions,
-  the listener acknowledges with a reaction and sends one quoted text
-  answer starting with the bot mention. It sends no progress card or ticks.
+  the listener sends one quoted answer starting with the bot mention.
+  It uses `msg_type=text`, so Feishu text formatting applies. It sets
+  `reply_in_thread=true` in topics. The bot gets no progress card or ticks.
+  It gets a reaction first unless `group_ack_policy=none` skips the reaction.
   The answer can also mention the owner for a decision. GET verification
   checks each mention key against the expected open ID and compares all
   remaining text exactly.
@@ -512,9 +531,11 @@ open ID. It escapes mentions in model output. DMs contain no mentions.
   alternating bots receive no further mentions until the chain resets.
   Bots never receive correction notices.
 
-Set `group_mention_back=false` to disable the asker mention. This can keep
-a bot from receiving the answer. Delivery modes and mentions already frozen
-before the upgrade stay unchanged.
+Set `group_mention_back=false` to disable the mention of a human asker.
+Bot text replies always mention the bot so it can receive the answer.
+Legacy events keep their frozen delivery modes and mentions. A legacy bot
+event still awaiting its first acknowledgement with no frozen mention
+gets the asker mention under the default policy.
 
 Group failure messages direct the owner to local records. Agent and event
 IDs remain in the journal and in the owner's private diagnostics.
@@ -529,7 +550,7 @@ New reply intents pin the trusted event's original `message_id` and chat, never 
 model-selected message or the ack's ID. Group text acknowledgements request a topic
 reply; p2p acknowledgements use the supported non-threaded quote path. The text is
 “收到，正在处理；完成后会回复这条消息。”, without internal workspace details.
-Separate quick, deep and clarification finals request a native quote of the original user
+Separate quick, deep and clarification replies to people request a native quote of the original user
 message with `reply_in_thread=false`. The shared messages adapter verifies the
 source by GET before POST, journals its relationships and verifies the returned
 parent/root/thread alongside identity, chat and content. Reply failure never
@@ -597,9 +618,15 @@ the listener retries the same request ID and frozen card after 2, 5 and 10
 seconds. It processes other events between attempts and keeps the retry
 count across restarts. Before each attempt, it checks for an absent action
 or a known pre-send state without an update intent, acknowledgement or
-pending request. If all three retries also fail before PATCH starts, the listener sends
+pending request. After the third failed retry, the listener checks the
+journal under lock and closes any interrupted preflight before sending
 one separate quoted reply using `inbound:KEY:final-reply`.
-An uncertain PATCH leaves `final_unknown` and stops further delivery.
+An uncertain PATCH leaves `final_unknown` and stops further group delivery.
+
+In the December 23 incident the final PATCH failed before the shared
+action row existed. CLI authentication happens after creating that row.
+The original exception type was not recorded. For a failure before that
+row, `patch_attempts` now records the exception class and omits its message.
 
 For human askers, set `group_final_delivery` to `new_message` to send a
 separate quoted reply from the start. In either separate-reply case, the
@@ -608,12 +635,20 @@ update has its own retry count and the same preflight safeguards. If the
 answer is uncertain, it tries once to mark the card “结果待确认”. Neither
 update can resend the answer.
 
+Separate group replies (including bot text) and owner decision DMs also
+use the 2, 5 and 10 second delays. They retry only when the original
+journal entry proves authentication or the reply-source check failed
+before POST. The request ID, target and bytes stay fixed. Exhaustion
+leaves the group event at `final_failed`. An unknown POST is never retried.
+Progress ticks receive no retries.
+
 The bot's read-only CLI authentication checks (`config show` and
 `GET /bot/v3/info`) each allow two retries after 1 and 3 seconds, subject
 to the request deadline. An app or brand mismatch stops the check immediately.
 The process reuses a successful check for 10 minutes for the same CLI binary,
-arguments, profile, configuration directory and app ID. It never caches a
-failed check or repeats an uncertain publication request.
+arguments, profile, configuration directory, config file version and app ID.
+Only a new client's first check consults this cache. Expiry never triggers
+authentication after a write intent. Failed checks are never cached.
 
 The event freezes its delivery choice. The listener reads `guest_card_note`
 when it builds the final card. Delivery and mention preferences, tick settings and

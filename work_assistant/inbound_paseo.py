@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 from .process import execute, ProcessLaunchError
 from .util import strict_json, digest, dumps, outbound_guard
 
@@ -19,10 +20,23 @@ class QueryError(ProtocolError):
     """A failed read-only CLI query, safe to observe again without new actions."""
 
 
-def private_write(path, raw):
+def private_write(path, raw, *, replace=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.parent.is_symlink(): raise ProtocolError('private artifact directory cannot be a symlink')
+    if replace:
+        # Only for draft artifacts with no durable hash or send intent.
+        fd, name = tempfile.mkstemp(dir=str(path.parent))
+        try:
+            with os.fdopen(fd,'wb') as out:
+                os.fchmod(out.fileno(),0o600)
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(name,path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+        return
     try:
         fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
