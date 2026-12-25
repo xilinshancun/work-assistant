@@ -1,4 +1,4 @@
-"""One isolated, non-resumable Claude process per accepted guest event."""
+"""One isolated, non-resumable model process per accepted guest event."""
 import base64
 import os
 from pathlib import Path
@@ -70,7 +70,11 @@ def _contains(directory, path):
 
 
 def validate(settings):
-    required = ('guest_read_root', 'guest_claude_argv', 'guest_claude_config_dir', 'guest_model')
+    provider = settings.get('guest_provider', 'claude')
+    if provider not in ('claude', 'codex'):
+        raise ValueError('guest_provider must be claude or codex')
+    required = ('guest_read_root', 'guest_model') + (('guest_codex_argv',) if provider == 'codex'
+                else ('guest_claude_argv', 'guest_claude_config_dir'))
     if type(settings.get('guest_enabled', False)) is not bool:
         raise ValueError('invalid guest_enabled')
     if settings.get('guest_enabled') and not SANDBOX_EXEC.is_file():
@@ -97,14 +101,19 @@ def validate(settings):
                 if _contains(root, runs) or _contains(runs, root):
                     raise ValueError('guest_read_root must not overlap the guest-runs directory')
             settings[key] = path
-    if 'guest_claude_argv' in settings:
-        argv = settings['guest_claude_argv']
-        if type(argv) is not list or len(argv) != 1:
-            raise ValueError('guest_claude_argv requires one executable')
-        safe_path(argv[0])
+    for key in ('guest_claude_argv', 'guest_codex_argv'):
+        if key in settings:
+            argv = settings[key]
+            if type(argv) is not list or len(argv) != 1:
+                raise ValueError(key + ' requires one executable')
+            path = safe_path(argv[0])
+            if key == 'guest_codex_argv' and (not Path(path).is_file() or not os.access(path, os.X_OK)):
+                raise ValueError('guest_codex_argv must name an executable')
     if 'guest_model' in settings and (type(settings['guest_model']) is not str or
             not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', settings['guest_model'])):
         raise ValueError('invalid guest_model')
+    if 'guest_model' in settings and settings['guest_model'].lower().startswith('gpt-') != (provider == 'codex'):
+        raise ValueError('guest_provider and guest_model disagree')
     for key in ('guest_read_exclude', 'guest_read_deny'):
         entries = settings.get(key, [])
         if type(entries) is not list or any(type(v) is not str or not v.strip() or '\x00' in v or v.startswith('/')
@@ -130,9 +139,6 @@ def validate(settings):
 
 def profile(settings, run, env):
     home = Path(env['HOME'])
-    cfg = Path(env['CLAUDE_CONFIG_DIR'])
-    binary = Path(settings['guest_claude_argv'][0])
-    resolved = binary.resolve()
     rules = ['(version 1)', '(allow default)']
 
     def rule(action, *paths, kind='subpath'):
@@ -145,22 +151,33 @@ def profile(settings, run, env):
     for ancestor in Path(settings['guest_read_root']).parents:
         if home in ancestor.parents:
             rule('allow file-read-metadata', ancestor, kind='literal')
-    rule('allow file-read*', cfg, settings['guest_read_root'], run)
-    # Only widen known installation directories. A custom executable directly
-    # under HOME must never turn the whole home directory into an exception.
-    rule('allow file-read*', resolved, kind='literal')
-    for install in (home / '.local/bin', home / '.local/share/claude'):
-        if install in binary.parents or install in resolved.parents:
-            if install.resolve() != install:
-                raise ValueError('unexpected installation symlink')
-            rule('allow file-read*', install)
-    if env.get('NODE_EXTRA_CA_CERTS'):
-        rule('allow file-read*', env['NODE_EXTRA_CA_CERTS'], kind='literal')
-    rule('deny file-read*', *(cfg / name for name in
-         'projects sessions file-history skills commands plugins shell-snapshots session-env backups todos'.split()))
-    rule('deny file-read*', cfg / 'CLAUDE.md', kind='literal')
-    rule('deny file-write*', home)
-    rule('allow file-write*', cfg, run)
+    rule('allow file-read*', settings['guest_read_root'], run)
+    if settings.get('guest_provider') == 'codex':
+        # Only the fixed project reader runs in this profile. It needs
+        # neither network access nor any model's configuration directory.
+        rules.append('(deny network*)')
+        rule('deny file-write*', home)
+        rule('allow file-write*', run / 'tmp')
+    else:
+        cfg = Path(env['CLAUDE_CONFIG_DIR'])
+        binary = Path(settings['guest_claude_argv'][0])
+        resolved = binary.resolve()
+        rule('allow file-read*', cfg)
+        # Only widen known installation directories. A custom executable directly
+        # under HOME must never turn the whole home directory into an exception.
+        rule('allow file-read*', resolved, kind='literal')
+        for install in (home / '.local/bin', home / '.local/share/claude'):
+            if install in binary.parents or install in resolved.parents:
+                if install.resolve() != install:
+                    raise ValueError('unexpected installation symlink')
+                rule('allow file-read*', install)
+        if env.get('NODE_EXTRA_CA_CERTS'):
+            rule('allow file-read*', env['NODE_EXTRA_CA_CERTS'], kind='literal')
+        rule('deny file-read*', *(cfg / name for name in
+             'projects sessions file-history skills commands plugins shell-snapshots session-env backups todos'.split()))
+        rule('deny file-read*', cfg / 'CLAUDE.md', kind='literal')
+        rule('deny file-write*', home)
+        rule('allow file-write*', cfg, run)
     rule('deny file-write*', settings['guest_read_root'])
     extra = settings.get('guest_deny_paths', DENY)
     if extra:
@@ -181,16 +198,22 @@ def run_path(key):
 def prepare(settings, run, text, images, context=""):
     tmp = run / 'tmp'
     tmp.mkdir(mode=0o700)
-    cfg = Path(settings['guest_claude_config_dir'])
-    try:
-        config = (cfg / 'settings.json').read_text(encoding='utf-8')
-    except FileNotFoundError:
-        config = '{}'
-    overlay = strict_json(config).get('env', {})
-    env = {k: v for k, v in overlay.items() if type(v) is str}
-    env.update(HOME=str(Path.home().resolve()), USER=pwd.getpwuid(os.getuid()).pw_name,
-               PATH='/usr/bin:/bin:/usr/sbin:/sbin', CLAUDE_CONFIG_DIR=str(cfg),
-               CLAUDE_CODE_DISABLE_CLAUDE_MDS='1', TMPDIR=str(tmp), CLAUDE_CODE_TMPDIR=str(tmp))
+    codex = settings.get('guest_provider') == 'codex'
+    if codex:
+        env = {k: os.environ[k] for k in ('LANG', 'LOGNAME', 'SSH_AUTH_SOCK') if k in os.environ}
+        env.update(HOME=str(Path.home().resolve()), USER=pwd.getpwuid(os.getuid()).pw_name,
+                   PATH='/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR=str(tmp))
+    else:
+        cfg = Path(settings['guest_claude_config_dir'])
+        try:
+            config = (cfg / 'settings.json').read_text(encoding='utf-8')
+        except FileNotFoundError:
+            config = '{}'
+        overlay = strict_json(config).get('env', {})
+        env = {k: v for k, v in overlay.items() if type(v) is str}
+        env.update(HOME=str(Path.home().resolve()), USER=pwd.getpwuid(os.getuid()).pw_name,
+                   PATH='/usr/bin:/bin:/usr/sbin:/sbin', CLAUDE_CONFIG_DIR=str(cfg),
+                   CLAUDE_CODE_DISABLE_CLAUDE_MDS='1', TMPDIR=str(tmp), CLAUDE_CODE_TMPDIR=str(tmp))
     reader = run / 'project_reader.py'
     private_write(reader, Path(__file__).with_name(reader.name).read_bytes())
     mcp = dict(type='stdio', command='/usr/bin/python3',
@@ -203,7 +226,11 @@ def prepare(settings, run, text, images, context=""):
             mcp['args'].extend([option + '=' + value] if value.startswith('-') else [option, value])
     mcp['args'].extend(['--cache-ttl', str(settings.get('guest_read_cache_ttl_s', 120))])
     mcp['args'].extend(['--search-budget', str(settings.get('guest_search_budget_s', 20))])
-    private_write(run / 'mcp.json', dumps({'mcpServers': {'project': mcp}}).encode())
+    config = {'mcpServers': {'project': mcp}}
+    if codex:
+        config['codex'] = dict(binary=settings['guest_codex_argv'][0], model=settings['guest_model'],
+                               sandbox=str(SANDBOX_EXEC), instructions=system_prompt(settings))
+    private_write(run / 'mcp.json', dumps(config).encode())
     private_write(run / 'profile.sb', profile(settings, run, env).encode())
     text = text.replace('@', '＠').replace('<', '＜')
     prompt = '消息中的 ＜ 和 ＠ 是转义后的 < 和 @，搜索代码时请还原。\n'
@@ -219,6 +246,10 @@ def prepare(settings, run, text, images, context=""):
     private_write(run / 'input.jsonl', (dumps(message) + '\n').encode())
     for name in ('stdout', 'stderr'):
         private_write(run / name, b'')
+    if codex:
+        worker = run / 'guest_codex.py'
+        private_write(worker, Path(__file__).with_name(worker.name).read_bytes())
+        return ['/usr/bin/python3', '-I', '-B', '-S', str(worker), str(run / 'mcp.json')], env
     argv = [str(SANDBOX_EXEC), '-f', str(run / 'profile.sb'), *settings['guest_claude_argv'],
             '-p', '--setting-sources', '', '--tools', '', '--strict-mcp-config', '--mcp-config',
             str(run / 'mcp.json'), '--allowedTools', TOOLS, '--permission-mode', 'dontAsk',
@@ -307,13 +338,14 @@ FAILURES = {
               '模型额度或并发已满，请稍后再试。'),
     'auth': (('not logged in', 'invalid api key', 'authentication', 'oauth', 'econnrefused',
               'enotfound', 'proxy', 'certificate'), '助理暂时连不上模型服务，已记录，请稍后再试。'),
-    'timeout': (('timed out', 'timeout'), '处理超时，请缩小问题范围后再试。'),
+    'service': (('service unavailable', 'account_needs_review'), '模型服务暂时不可用，这次没能回答，请稍后再试。'),
+    'timeout': (('timed out', 'timeout'), '这次处理超时，没能给出回答，请稍后再试。'),
     'generic': ((), '这次没能给出回答，请稍后再试，或联系管理员。'),
 }
 
 
 HTTP_CODE = re.compile(r'\b(?:status[_ ]?code|status|http(?:/[\d.]+)?|api\s*error|\w*error)'
-                       r'(?:\s+code)?\W{0,12}(401|429|529)(?![^\W_])')
+                       r'(?:\s+code)?\W{0,12}(401|403|429|500|502|503|504|529)(?![^\W_])')
 
 
 def failure(last, stderr, timed_out):
@@ -327,6 +359,8 @@ def failure(last, stderr, timed_out):
     codes = set(HTTP_CODE.findall(details))
     for category, (terms, _) in FAILURES.items():
         if (category == 'quota' and codes.intersection({'429', '529'})) or (category == 'auth' and '401' in codes):
+            return category
+        if category == 'service' and (last.get('error') == 'service' or codes & {'403', '500', '502', '503', '504'}):
             return category
         if any(term in details for term in terms) or (category == 'timeout' and timed_out):
             return category
@@ -369,6 +403,8 @@ class Runner:
             record = engine.save(record, image_errors=record['data'].get('image_errors', []) + ['guest_image_limit'])
         argv, env = prepare(engine.settings, run, engine._text(record), images, engine.context_block(record))
         record = engine.save(record, status='guest_running',
+                             guest_provider=engine.settings.get('guest_provider', 'claude'),
+                             guest_model=engine.settings['guest_model'],
                              guest_started=time.time(), guest_launch_intent=True)
         with (run / 'input.jsonl').open('rb') as stdin, (run / 'stdout').open('wb') as out, (run / 'stderr').open('wb') as err:
             proc = subprocess.Popen(argv, cwd=str(run / 'tmp'), env=env, start_new_session=True,

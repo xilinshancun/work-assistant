@@ -12,7 +12,7 @@ Work Assistant 是面向 Codex / Claude Code 使用者的本地优先开发者�
 | 项目事实 | 当前范围 |
 | --- | --- |
 | 状态与版本 | **Alpha 0.1.0a1**；见 [CHANGELOG](CHANGELOG.md)，不承诺稳定 API 或状态迁移 |
-| 平台 | Python **3.9+**，macOS / Linux。飞书访客问答仅支持 macOS，需有 `sandbox-exec` 并安装、登录 Claude Code。原生 Windows 不支持，WSL2 未验收 |
+| 平台 | Python **3.9+**，macOS / Linux。飞书访客问答仅支持 macOS，需有 `sandbox-exec` 并登录支持隔离会话的 Codex 或 Claude Code。原生 Windows 不支持，WSL2 未验收 |
 | Python 依赖 | 运行时无第三方 Python 包；真实任务仍需要外部模型 CLI |
 | 安装与命名 | 从源码 `pip install .`；分发名 `local-work-assistant`、模块 `work_assistant`、命令 `wa` |
 | 数据与网络 | journal、证据和报告保存在本地；真实任务会调用你配置的模型服务 |
@@ -105,7 +105,7 @@ wa example --output practice-project
 - **数据是不是全程不出本机？** 本地存储是默认；真实模型和飞书调用仍会离开本机。不要把 local-first 当成离线推理。
 - **“不重放”保证到哪里？** 同一配置和共享 journal 内的恢复契约；不是跨机器 exactly-once。复制数据库不能提供跨副本互斥。
 - **`verified` 是什么？** 具体检查范围写在回执里。消息回读不证明业务事实正确或对方已读；默认卡片回读不完整核验 URL 和样式。
-- **能自动定时或面向所有人聊天吗？** 没有内置调度器。飞书入站默认关闭。开启后只接收本人的私聊和允许群内本人的 @ 消息。访客问答仅支持 macOS，需有 `sandbox-exec` 并安装、登录 Claude Code。单独启用后，其他群成员和机器人可 @ 助理，只读查询 `guest_read_root` 指定的目录。`project_id` 的授权不覆盖该目录。助理回复不 @ 任何人，只订阅 @ 事件的机器人收不到回复。
+- **能自动定时或面向所有人聊天吗？** 没有内置调度器。飞书入站默认关闭。开启后只接收本人的私聊和允许群内本人的 @ 消息。访客问答仅支持 macOS，需有 `sandbox-exec` 并登录支持隔离会话的 Codex 或 Claude Code。单独启用后，其他群成员和机器人可 @ 助理，只读查询 `guest_read_root` 指定的目录。`project_id` 的授权不覆盖该目录。助理回复不 @ 任何人，只订阅 @ 事件的机器人收不到回复。
 
 见[能力边界](docs/capabilities.md)、[安全模型](SECURITY.md)和[路线图](docs/positioning.md#下一阶段按什么顺序做)。
 

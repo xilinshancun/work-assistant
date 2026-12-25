@@ -3,7 +3,7 @@
 This foreground command handles the owner's direct messages and group mentions.
 It is disabled when `inbound` is absent or `enabled` is false. Guest access in
 approved groups requires a separate opt-in and works only on macOS with
-`/usr/bin/sandbox-exec`. Install Claude Code and sign in before enabling guests.
+`/usr/bin/sandbox-exec`. Sign in to Codex or Claude Code before enabling guests.
 
 Intake does not alter daily schedules, report rendering, publishing or
 outgoing-message authorization.
@@ -40,19 +40,27 @@ provider supports the model, `high` thinking and the selected permission mode.
 If the provider lacks the default `auto-review` mode, set `gpt_mode` to `auto`
 for the standard approval flow. Intake never switches accounts or providers.
 
-For the owner, `group_routing` is `auto`. DeepSeek Harness (DSH) gets up to 20 seconds
-to answer without tools or pass the question to Paseo GPT. If DSH fails, the
-question goes to Paseo GPT. Set `group_routing` to `direct` to send every owner
-group mention straight to Paseo GPT, including greetings. Owner DMs without
-images still use DSH first. Image questions bypass DSH. Both paths share the same limit of one active Paseo task.
+For the owner, `group_routing` controls group mentions and `p2p_routing` controls
+private messages. Each defaults to `auto`. DeepSeek Harness (DSH) gets up to
+20 seconds to answer without tools or pass the question to Paseo GPT. If DSH
+fails, the question goes to Paseo GPT. Set both fields to `direct` to send all
+owner questions to that GPT model, including greetings. Images always bypass
+DSH. Both paths share the same limit of one active Paseo task.
+
+Guest questions have their own provider and model. To use the same GPT model
+for everyone, select it in both `gpt_model` and `guest_model`, configure the
+Codex guest below and set both owner routes to `direct`. Finish outstanding
+requests before changing any of these settings. The listener checks the original
+configuration before resuming a request.
 
 The default `group_scope` of `test` limits group replies to `test_chat_id`.
 Choose `all` only if the owner wants replies visible in every group the bot joins.
 Both scopes require a bot mention by ID. By default only the owner can ask.
 Changing the scope does not replay ignored messages.
 
-To allow guest questions, merge the following synthetic example into `inbound`.
-Replace all three absolute paths and the model before enabling it. Users and
+To allow guest questions, merge the following Claude Code example into `inbound`.
+For Codex, replace the provider fields as shown below. Set the absolute paths
+and model to match your installation before enabling guest access. Users and
 bots in allowed groups can get answers drawn from the directory set in
 `guest_read_root`. The grants for `project_id` do not cover this directory.
 Check that the entire audience may see those answers.
@@ -65,6 +73,7 @@ The read root cannot equal, contain or sit inside the `guest-runs` directory.
 {
   "guest_enabled": true,
   "guest_read_root": "/Users/example/work/example-project",
+  "guest_provider": "claude",
   "guest_claude_argv": ["/Users/example/.local/bin/claude"],
   "guest_claude_config_dir": "/Users/example/.claude-guest",
   "guest_model": "example-model",
@@ -82,8 +91,23 @@ The read root cannot equal, contain or sit inside the `guest-runs` directory.
 }
 ```
 
-The first five fields enable and configure guests. The optional
-`guest_owner_label` identifies the owner in the guest prompt.
+For Codex, keep `guest_enabled`, `guest_read_root` and the shared settings.
+Remove `guest_claude_argv` and `guest_claude_config_dir`. Replace the provider
+and model and supply the absolute path of one trusted executable.
+
+```json
+{
+  "guest_provider": "codex",
+  "guest_codex_argv": ["/opt/example/bin/codex"],
+  "guest_model": "gpt-example"
+}
+```
+
+Use a supported GPT model ID beginning with `gpt-`. Existing configurations
+without `guest_provider` select Claude Code. A mismatched GPT model and provider
+fail validation. A failed turn never switches to another provider.
+
+The optional `guest_owner_label` identifies the owner in the guest prompt.
 The prompt includes `guest_project_label` and the model may repeat it in
 replies, so leave it unset if guests should not see the project name.
 Omit or leave either label empty for generic wording.
@@ -110,7 +134,32 @@ human message or an idle gap longer than `bot_idle_reset_s` to reset the sequenc
 this interval follows `bot_window_s`. The per-sender limit still applies.
 
 Guests use a separate FIFO queue and never occupy the owner's Paseo slot.
-Each run also needs Git and `/usr/bin/python3`. Set `guest_claude_argv` to
+Each run also needs Git and `/usr/bin/python3`.
+
+### Codex guests
+
+The trusted executable must support the experimental `app-server` protocol,
+ephemeral threads with no environments, dynamic tools and explicit final answers.
+Use an installation dedicated to guest queries. It must authenticate without
+inheriting the listener's API keys or `CODEX_HOME`. The executable itself runs
+as the listener user, so review any wrapper and its account before enabling it.
+
+The listener checks the requested model, disabled features, read-only sandbox,
+empty environment and absence of inherited MCP servers before passing the
+question to Codex. A separate local reader runs under `sandbox-exec` with
+network access disabled. The only tools it exposes list files, read files,
+search text and list recent commits under `guest_read_root`. Question text,
+attached images and selected reader results reach the configured model.
+Test a harmless question against a synthetic read root before enabling real data.
+
+Only a completed turn with a final answer can produce a reply. If the server
+requests an approval, changes models or fails the isolation checks, the guest
+receives a generic failure notice. The listener records the requested provider
+and model on the event. A notice alone does not prove that the model answered.
+
+### Claude Code guests
+
+Set `guest_claude_argv` to
 a list containing one absolute path. Use the native installer binary
 (`~/.local/bin/claude`, with `~` expanded) or a self-contained binary outside
 HOME. The guest has a fixed `PATH` of `/usr/bin:/bin:/usr/sbin:/sbin`.
@@ -143,6 +192,9 @@ Check both layers of protection before rollout.
 The file `settings.json` in `guest_claude_config_dir` is optional. If present,
 it must be a valid JSON object. The listener loads only string values
 from its `env` object. Both `TMPDIR` and `CLAUDE_CODE_TMPDIR` point into the private run directory.
+
+### Recovery and reader limits
+
 On restart the listener checks the group leader and run path before adopting
 or stopping a process. It never relaunches the guest. If identity checks fail,
 the listener records the first failure time and keeps the slot. If identity

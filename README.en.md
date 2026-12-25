@@ -12,7 +12,7 @@ A local-first developer work assistant for Codex / Claude Code users. A one-shot
 | Project fact | Current scope |
 | --- | --- |
 | Status and version | **Alpha 0.1.0a1**; see [CHANGELOG](CHANGELOG.md). No stable API or state-migration promise |
-| Platforms | Python **3.9+**, macOS / Linux. Feishu guest access requires macOS with `sandbox-exec` and an installed, signed-in copy of Claude Code. Native Windows unsupported, WSL2 unverified |
+| Platforms | Python **3.9+**, macOS / Linux. Feishu guest access requires macOS with `sandbox-exec` and a signed-in Codex installation with isolated threads or a signed-in copy of Claude Code. Native Windows unsupported, WSL2 unverified |
 | Python dependencies | No third-party Python runtime packages; real tasks still require external model CLIs |
 | Installation and names | Install from source with `pip install .`; distribution `local-work-assistant`, module `work_assistant`, command `wa` |
 | Storage and network | Journals, evidence, and reports stay local; real tasks call your configured model service |
@@ -105,7 +105,7 @@ wa example --output practice-project
 - **Does all data stay on the machine?** Storage is local by default; real model and Feishu requests leave the machine. Local-first does not mean offline inference.
 - **How far does non-replay extend?** It is a recovery contract within the same configuration and shared journal, not cross-machine exactly-once delivery. Database copies do not share locks.
 - **What does `verified` prove?** Receipts state the checks performed. Message readback does not prove business truth or that a recipient read it; default card readback does not fully verify URLs and styles.
-- **Does it schedule work or chat with everyone?** There is no built-in scheduler. Feishu intake is off by default. When enabled it accepts owner DMs and owner mentions in allowed groups. Guest access is macOS-only and requires `sandbox-exec` and an installed, signed-in copy of Claude Code. A separate opt-in lets other users and bots in those groups @mention the assistant for read-only queries on the directory set in `guest_read_root`. The grants for `project_id` do not cover that directory. Replies contain no mentions, so bots subscribed only to mentions will miss them.
+- **Does it schedule work or chat with everyone?** There is no built-in scheduler. Feishu intake is off by default. When enabled it accepts owner DMs and owner mentions in allowed groups. Guest access is macOS-only and requires `sandbox-exec` and a signed-in Codex installation with isolated threads or a signed-in copy of Claude Code. A separate opt-in lets other users and bots in those groups @mention the assistant for read-only queries on the directory set in `guest_read_root`. The grants for `project_id` do not cover that directory. Replies contain no mentions, so bots subscribed only to mentions will miss them.
 
 See [capabilities](docs/capabilities.md), the [security model](SECURITY.md), and the [roadmap](docs/positioning.md#下一阶段按什么顺序做).
 

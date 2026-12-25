@@ -693,7 +693,7 @@ class InboundExtended(unittest.TestCase):
             done = self.engine.advance(r)
         self.assertEqual([c.args for c in killed.call_args_list], [(123456, signal.SIGTERM), (123456, signal.SIGKILL)])
         self.assertEqual(done['data']['status'], 'needs_user')
-        self.assertIn('处理超时，请缩小问题范围后再试。', self.replies[-1][2])
+        self.assertIn('这次处理超时，没能给出回答，请稍后再试。', self.replies[-1][2])
 
     def test_recovered_result_and_pid_reuse(self):
         self.fake_runner()

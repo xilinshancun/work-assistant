@@ -116,8 +116,9 @@ def validate(conf,store,enabled=False):
         raise ValueError('invalid inbound group names')
     if value.get('gpt_mode','auto-review') not in ('auto','auto-review'):
         raise ValueError('inbound.gpt_mode must be auto or auto-review')
-    if value.get('group_routing','auto') not in ('auto','direct'):
-        raise ValueError('inbound.group_routing must be auto or direct')
+    for key in ('group_routing', 'p2p_routing'):
+        if value.get(key,'auto') not in ('auto','direct'):
+            raise ValueError('inbound.'+key+' must be auto or direct')
     if type(value.get('group_ack_policy','thread')) is not str or value.get('group_ack_policy','thread') not in ('thread','none','reaction','card'):
         raise ValueError('inbound.group_ack_policy must be thread, none, reaction or card')
     if type(value.get('ack_reaction','Get')) is not str or value.get('ack_reaction','Get') not in reactions.EMOJIS:
@@ -659,8 +660,9 @@ class Engine:
         data=record['data']
         if data['event']['message_type']=='image' or (data['event']['message_type']=='post' and data.get('has_images')):
             return self.save(record,decision={'decision':'escalate','reason':'image_input'},status='escalating')
-        if record['data']['event']['chat_type']=='group' and self.settings.get('group_routing')=='direct':
-            decision={'decision':'escalate','reason':'group_direct','provider':self.settings['gpt_provider'],
+        chat_type=data['event']['chat_type']
+        if self.settings.get(chat_type+'_routing')=='direct':
+            decision={'decision':'escalate','reason':chat_type+'_direct','provider':self.settings['gpt_provider'],
                       'model':self.settings.get('gpt_model')}
             return self.save(record,decision=decision,status='escalating')
         record=self.save(record,status='triaging')
