@@ -189,10 +189,22 @@ class LarkCLITests(Base):
         self.mode()
         self.assertEqual(self.send(retry=True)["status"], "completed")
 
+    @staticmethod
+    def timeout_post(endpoint):
+        # Only the deliberately stalled POST has a short deadline. Keep
+        # authentication, document setup, readback and recovery independent
+        # of the time it takes to start a fresh Python interpreter.
+        def process(argv, *args, **kwargs):
+            if "api" in argv:
+                i = argv.index("api")
+                if argv[i+1] == "POST" and argv[i+2].endswith(endpoint):
+                    kwargs["timeout"] = .2
+            return execute(argv, *args, **kwargs)
+        return process
+
     def test_mutation_timeout_unknown_never_automatically_retried(self):
-        self.settings["cli_timeout"] = .2
         self.mode(timeout=True)
-        result = self.send()
+        result = self.send(process=self.timeout_post("/im/v1/messages"))
         self.assertEqual(result["status"], "outcome_unknown")
         self.assertEqual(result["pending"]["stage"], "create_card")
         self.assertEqual(result["document_id"], "doc-fixture")
@@ -267,9 +279,9 @@ class LarkCLITests(Base):
                 self.send(retry=True)
 
     def unknown_share(self):
-        self.settings.update(document_member_env="WA_APPROVED_MEMBER", cli_timeout=.2)
+        self.settings.update(document_member_env="WA_APPROVED_MEMBER")
         self.mode(share_timeout=True)
-        result = self.send()
+        result = self.send(process=self.timeout_post("/members"))
         self.assertEqual(result["status"], "outcome_unknown")
         self.assertEqual(result["document_member_status"], "outcome_unknown")
         self.assertTrue((self.directory / "granted.json").exists())
