@@ -21,7 +21,7 @@ from .util import digest, dumps, now, outbound_guard, strict_json
 MAX_TEXT_BYTES = 16 * 1024
 KIND = "outgoing_message"
 UNRESOLVED = {"preparing", "sending", "outcome_unknown", "verification_pending", "needs_user"}
-REPLY_FIELDS = ("reply_to_message_id", "reply_in_thread", "reply_source", "reply_ack_checks",
+REPLY_FIELDS = ("expected_thread_id", "reply_to_message_id", "reply_in_thread", "reply_source", "reply_ack_checks",
                 "observed_parent_id", "observed_root_id", "observed_thread_id", "requested_placement",
                 "observed_placement", "placement_matches_request")
 
@@ -65,7 +65,7 @@ def _client(settings, identity, transport, base, process):
     return make_client(dict(settings), transport=transport, base=base, process=process)
 
 
-def _reply_source(client, message_id, chat_id):
+def source_message(client, message_id, chat_id):
     result = client.request("GET", "/im/v1/messages/" + quote(message_id, safe=""))
     if type(result) is not dict or type(result.get("items")) is not list or len(result["items"]) != 1:
         raise MessageError("reply source must be exactly the known message")
@@ -73,34 +73,59 @@ def _reply_source(client, message_id, chat_id):
     if (type(source) is not dict or source.get("message_id") != message_id
             or source.get("chat_id") != chat_id or source.get("deleted", False) is not False):
         raise MessageError("reply source does not match the original chat/message or was deleted")
+    return source
+
+
+def _reply_source(client, message_id, chat_id, expected_thread_id=None):
+    source = source_message(client, message_id, chat_id)
     frozen = {"message_id": message_id, "chat_id": chat_id}
     for field in ("parent_id", "root_id", "thread_id"):
         value = source.get(field)
         frozen[field] = None if value in (None, "") else _id(value, "source " + field,
             "om_" if field != "thread_id" else "omt_")
+    if expected_thread_id is not None and frozen["thread_id"] != expected_thread_id:
+        raise MessageError("reply source thread differs from the inbound event")
     return frozen
 
 
 def _reply_checks(data, message, readback=False):
     source = data["reply_source"]
-    # Official replies inside an existing topic point parent/root to the topic
-    # root, including replies to a child. The requested source remains frozen.
     thread = message.get("thread_id")
     # false requests may still be placed in a topic by the service. Accept that
     # placement only with the same exact topic-root/parent/thread relationships.
     threaded = data["reply_in_thread"] or bool(source.get("thread_id")) or thread not in (None, "")
     root = (source.get("root_id") or source["message_id"]) if source.get("thread_id") or not threaded else source["message_id"]
-    parent = root if threaded else source["message_id"]
+    # In an existing topic Feishu may reference the selected child directly
+    # or flatten the reply under the root. Never accept a sibling as parent.
+    parents = (source["message_id"], root) if source.get("thread_id") else (source["message_id"],)
     valid_thread = type(thread) is str and re.fullmatch(r"omt_[A-Za-z0-9_-]{1,196}", thread) is not None
-    checks = {"reply_parent": message.get("parent_id") == parent,
+    checks = {"reply_parent": message.get("parent_id") in parents,
               "reply_root": message.get("root_id") == root,
               "reply_chat": message.get("chat_id") == source["chat_id"],
               "reply_thread": (valid_thread and (not source.get("thread_id") or thread == source["thread_id"]))
                               if threaded else thread in (None, "")}
     if readback:
+        checks["reply_parent"] = checks["reply_parent"] and message.get("parent_id") == data.get("observed_parent_id")
         checks["reply_thread"] = bool(checks["reply_thread"] and
             (None if thread in (None, "") else thread) == data.get("observed_thread_id"))
     return checks
+
+
+def _reply_acknowledged(data):
+    ack = data.get("reply_ack_checks")
+    if not ack:
+        return False
+    if all(ack.values()):
+        return True
+    # Older receipts required a topic-root parent. Recheck only that case
+    # using the original ACK fields. Keep the stored verdict for audit.
+    source = data["reply_source"]
+    return (ack == {"reply_parent": False, "reply_root": True, "reply_chat": True, "reply_thread": True}
+            and data.get("send_acknowledged") is True
+            and bool(source.get("thread_id")) and bool(source.get("root_id"))
+            and data.get("observed_parent_id") == source["message_id"]
+            and data.get("observed_root_id") == source["root_id"]
+            and data.get("observed_thread_id") == source["thread_id"])
 
 
 def _placement(message):
@@ -235,7 +260,7 @@ def _readback(store, record, client, persist=True):
             checks["text"] = checks.pop("content")
         if data.get("reply_to_message_id"):
             checks.update(_reply_checks(data, message, readback=True))
-            checks["reply_acknowledgement"] = bool(data.get("reply_ack_checks")) and all(data["reply_ack_checks"].values())
+            checks["reply_acknowledgement"] = _reply_acknowledged(data)
         verified = all(checks.values())
         indistinguishable = (data.get('operation') == 'update_card' and bool(data.get('pending'))
                              and data.get('previous_projection_hash') == digest(card_projection(card))) if card else False
@@ -269,7 +294,7 @@ def _readback(store, record, client, persist=True):
 
 def send(store, settings, request_id, receive_id_type, receive_id, text_file, confirm=False,
          transport=http, base=BASE, process=None, card_file=None, identity="bot",
-         reply_to_message_id=None, reply_in_thread=False, retry_preflight=False, reason=None):
+         reply_to_message_id=None, reply_in_thread=False, retry_preflight=False, reason=None, expected_thread_id=None):
     """One explicit user request. Reentry never performs a second POST."""
     _settings(settings)
     owner = _identity(settings, identity)
@@ -288,6 +313,10 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
     if type(receive_id_type) is not str or receive_id_type not in {"chat_id", "open_id"}:
         raise MessageError("receive-id-type must be chat_id or open_id")
     _id(receive_id, "receive-id", "oc_" if receive_id_type == "chat_id" else "ou_")
+    if expected_thread_id is not None:
+        _id(expected_thread_id, "expected thread", "omt_")
+        if not reply_to_message_id:
+            raise MessageError("thread check requires an explicit reply source")
     if type(reply_in_thread) is not bool:
         raise MessageError("reply-in-thread must be an explicit boolean")
     if reply_to_message_id is not None:
@@ -317,6 +346,7 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
                        or record["data"].get("identity", "bot") != identity
                        or record["data"].get("reply_to_message_id") != reply_to_message_id
                        or record["data"].get("reply_in_thread", False) != reply_in_thread
+                       or record["data"].get("expected_thread_id") != expected_thread_id
                        or (identity == "user" and record["data"].get("expected_sender_user_open_id") != owner)):
             raise MessageError("request-id already belongs to different target/content; do not replace it")
         retrying = retry_preflight and record and record["data"]["status"] != "completed"
@@ -349,7 +379,8 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
                     "prior_status": record["data"]["status"] if record else None, "confirm_required": True, "msg_type": msg_type,
                     "identity": identity, "expected_sender_user_open_id": owner,
                     "reply_to_message_id": reply_to_message_id, "reply_in_thread": reply_in_thread,
-                    "requested_placement": ("thread" if reply_in_thread else "main") if reply_to_message_id else None}
+                    "expected_thread_id": expected_thread_id,
+                    "requested_placement": ("thread" if reply_in_thread or expected_thread_id else "main") if reply_to_message_id else None}
         if record and not retrying:
             return _receipt(_recover(store, record), no_op=True)
         for prior in store.records(KIND):
@@ -371,7 +402,8 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
                 record = store.record(KIND, {"schema": "wa.message.v1", "request_id": request_id,
                     "identity": identity, "expected_sender_user_open_id": owner,
                     "reply_to_message_id": reply_to_message_id, "reply_in_thread": reply_in_thread,
-                    "requested_placement": ("thread" if reply_in_thread else "main") if reply_to_message_id else None,
+                    "expected_thread_id": expected_thread_id,
+                    "requested_placement": ("thread" if reply_in_thread or expected_thread_id else "main") if reply_to_message_id else None,
                     "receive_id_type": receive_id_type, "receive_id": receive_id, "target_sha256": target_hash,
                     "text_sha256": text_hash, "source_artifact": artifact, "msg_type": msg_type,
                     "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, "wa.outgoing-message:" + request_id)),
@@ -391,7 +423,7 @@ def send(store, settings, request_id, receive_id_type, receive_id, text_file, co
             return _receipt(record)
         if reply_to_message_id:
             try:
-                source = _reply_source(client, reply_to_message_id, receive_id)
+                source = _reply_source(client, reply_to_message_id, receive_id, expected_thread_id)
                 record = _save(store, record, reply_source=source)
             except BaseException as exc:
                 record = _save(store, record, status="failed", verification_status="not_sent",

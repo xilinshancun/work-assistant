@@ -12,9 +12,41 @@ workflow can publish; normal test CI never uploads to a registry.
   documentation and performance tasks. Source distributions no longer include
   them.
 
-- Publish the Feishu agent skill with message, daily delivery and owner intake
+- Publish the Feishu agent skill with message, daily delivery and inbound
   instructions. Its offline helper prepares a card for an acknowledged report
   and fixed document using the operator's own bindings.
+- Answer @mentions from any member or bot in approved Feishu groups when
+  guest access is enabled. The owner keeps quick answers and Paseo deep analysis.
+  Claude Code answers guests using read-only access to one project under macOS
+  `sandbox-exec`. Only the owner can ask by direct message.
+- Set `group_scope=all` to answer mentions in every group the bot joins.
+  If guests are enabled, members and bots in all those groups can ask.
+- Set `group_history_dir` to save each verified group reply and its question
+  in a private file, including guest exchanges.
+- Route the owner's group mentions straight to Paseo with `group_routing=direct`.
+- Collect the owner's group tasks in one Paseo project with `paseo_project_id`
+  and label the workspaces with `group_names`.
+- Allow additional trusted Paseo provider aliases with `gpt_provider_aliases`.
+- Stop and clean up an identified guest run with `inbound resolve --guest`
+  without sending another reply.
+- Accept the selected child message or the topic root as the `parent_id`
+  when verifying `messages send --reply-to` in an existing topic.
+- Raise the event line limit from 64 KiB to 1 MiB. Skip oversized lines
+  and keep listening.
+- Accept image messages and images in posts. Flag unreadable images in replies.
+- Show a thinking card immediately with `group_ack_policy=card`. The answer
+  replaces the verified card by default (`group_final_delivery=patch`). Choose
+  `new_message` for a separate quoted reply.
+- Keep replies and reactions in the original Feishu topic. Verify the topic
+  on replies and every card update.
+- Strip configured signature lines and dash-prefixed sign-offs from quoted
+  context and new replies.
+- Ask the guest model to answer directly without naming sources, projects,
+  file paths, tools or access limits.
+- Omit the guest card note by default. Set `guest_card_note` to add a short
+  note without HTTP or HTTPS links.
+- Limit consecutive bot requests separately in each group chat and topic
+  to prevent reply loops.
 - Verify Markdown card readback across split text runs. Recover an original send
   after a recorded pre-send authentication failure with an explicit reason.
   The Lark CLI also inherits standard network proxy settings.

@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 from work_assistant.config import load, doctor
@@ -73,8 +74,10 @@ class LarkCLITests(Base):
             "LARKSUITE_CLI_PROFILE": "old-profile", "LARK_CHANNEL": "1", "OPENCLAW_HOME": "old", "HERMES_HOME": "old"})
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.pacing = patch("work_assistant.lark_cli.time.sleep")
-        self.pacing.start()
+        # Skip adapter pacing only. Patching time.sleep globally also
+        # disables the process monitor's polling delay and starves the fixture.
+        self.pacing = patch("work_assistant.lark_cli.time", wraps=time)
+        self.pacing.start().sleep.side_effect = lambda _: None
         self.addCleanup(self.pacing.stop)
         self.task()
         self.report = generate_report(self.s, self.p["id"], "2026-01-15")
@@ -186,10 +189,22 @@ class LarkCLITests(Base):
         self.mode()
         self.assertEqual(self.send(retry=True)["status"], "completed")
 
+    @staticmethod
+    def timeout_post(endpoint):
+        # Only the deliberately stalled POST has a short deadline. Keep
+        # authentication, document setup, readback and recovery independent
+        # of the time it takes to start a fresh Python interpreter.
+        def process(argv, *args, **kwargs):
+            if "api" in argv:
+                i = argv.index("api")
+                if argv[i+1] == "POST" and argv[i+2].endswith(endpoint):
+                    kwargs["timeout"] = .2
+            return execute(argv, *args, **kwargs)
+        return process
+
     def test_mutation_timeout_unknown_never_automatically_retried(self):
-        self.settings["cli_timeout"] = .2
         self.mode(timeout=True)
-        result = self.send()
+        result = self.send(process=self.timeout_post("/im/v1/messages"))
         self.assertEqual(result["status"], "outcome_unknown")
         self.assertEqual(result["pending"]["stage"], "create_card")
         self.assertEqual(result["document_id"], "doc-fixture")
@@ -264,9 +279,9 @@ class LarkCLITests(Base):
                 self.send(retry=True)
 
     def unknown_share(self):
-        self.settings.update(document_member_env="WA_APPROVED_MEMBER", cli_timeout=.2)
+        self.settings.update(document_member_env="WA_APPROVED_MEMBER")
         self.mode(share_timeout=True)
-        result = self.send()
+        result = self.send(process=self.timeout_post("/members"))
         self.assertEqual(result["status"], "outcome_unknown")
         self.assertEqual(result["document_member_status"], "outcome_unknown")
         self.assertTrue((self.directory / "granted.json").exists())

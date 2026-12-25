@@ -9,7 +9,7 @@ from .process import subprocess_environment
 
 EVENT = 'im.message.receive_v1'
 READY = '[event] ready event_key=' + EVENT
-MAX_LINE = 64 * 1024
+MAX_LINE = 1024 * 1024
 
 
 class Consumer:
@@ -36,7 +36,10 @@ class Consumer:
                     line=self.proc.stdout.readline(MAX_LINE+1)
                     if not line:break
                     if len(line)>MAX_LINE:
-                        on_diagnostic('stdout_limit');self.failure='stdout_limit';break
+                        while line and not line.endswith(b'\n'):
+                            line=self.proc.stdout.readline(MAX_LINE+1)
+                        on_diagnostic('stdout_oversized_line_skipped')
+                        continue
                     on_line(line)  # Durable journal before reading the next event.
             except BaseException:
                 self.failure='journal_reader_failure'
@@ -47,7 +50,10 @@ class Consumer:
                     line=self.proc.stderr.readline(MAX_LINE+1)
                     if not line:break
                     if len(line)>MAX_LINE:
-                        self.failure='stderr_limit';on_diagnostic('stderr_limit');break
+                        while line and not line.endswith(b'\n'):
+                            line=self.proc.stderr.readline(MAX_LINE+1)
+                        on_diagnostic('stderr_oversized_line_skipped')
+                        continue
                     text=line.decode('utf-8','replace').strip()
                     if text==READY:self.ready.set();on_diagnostic('ready')
                     elif 'seq gap' in text or 'dropped oldest' in text:on_diagnostic('delivery_gap')

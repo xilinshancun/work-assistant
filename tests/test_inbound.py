@@ -55,7 +55,12 @@ class FakeWorktrees:
 class FakePaseo:
     def __init__(self):self.calls=[];self.matches=[];self.crash=None;self.state='terminal';self.output=True;self.nonce_bad=False
     def lookup(self,key,cwd):self.calls.append(('lookup',key,cwd));return self.matches
-    def launch(self,key,cwd,request,result):
+    def create_workspace(self,cwd,title):
+        self.calls.append(('workspace',str(cwd),title))
+        return 'wks_synthetic'
+    def launch(self,key,cwd,request,result,workspace_id=None,images=()):
+        self.images=images
+        self.workspace_id=workspace_id
         self.calls.append(('run',key,cwd,str(request),str(result)))
         self.matches=['agent_synthetic']
         if self.output:
@@ -105,7 +110,7 @@ class InboundTests(unittest.TestCase):
         cases=[{'sender_id':'ou_other'},{'sender_type':'bot'},{'sender_type':'app'}, {'sender_id':'ou_bot'},
             {'chat_type':'group','chat_id':'oc_other','mentions':[{'id':'ou_bot'}]},
             {'chat_type':'group','mentions':[]},{'chat_type':'group','mentions':[{'id':'ou_fake','name':'Work Assistant'}]},
-            {'message_type':'image'},{'create_time':'1'}, {'create_time':str(round((time.time()+600)*1000))},
+            {'message_type':'file'},{'create_time':'1'}, {'create_time':str(round((time.time()+600)*1000))},
             {'type':'other.event'},{'chat_type':'unknown'}]
         for n,changes in enumerate(cases):
             r=self.accept(message_id='om_filter_'+str(n),content='private_unrelated_text',**changes)
@@ -117,6 +122,92 @@ class InboundTests(unittest.TestCase):
         r=self.accept(chat_type='group',content='@_user_1 你好',mentions=[{'key':'@_user_1','id':'ou_bot','name':'arbitrary'}])
         self.assertEqual(Path(r['data']['source_artifact']).read_text(),'你好');self.engine.advance(r)
         self.assertEqual(len(self.replies),1)
+
+    def test_group_direct_uses_paseo_even_for_a_greeting_and_preserves_dm_routing(self):
+        self.conf['inbound'].update(group_routing='direct',group_ack_policy='reaction',
+                                    gpt_provider='codex-example',gpt_provider_aliases=['codex-example'],
+                                    gpt_model='synthetic-model')
+        self.engine=self.new_engine()
+        reactions=[]
+        def react(*args):
+            reactions.append(args)
+            return {'status':'completed','verification_status':'verified'}
+        self.engine.reactor=react
+        group=self.accept(chat_type='group',content='@_bot 你好',mentions=[{'key':'@_bot','id':'ou_bot'}])
+        running=self.engine.advance(group)
+        self.assertEqual(running['data']['status'],'gpt_running')
+        self.assertEqual(running['data']['decision']['reason'],'group_direct')
+        self.assertEqual(self.ds.calls,[])
+        self.assertEqual(len(reactions),1)
+        self.assertEqual(self.replies,[])
+        self.assertEqual(self.paseo.request['user_text'],'你好')
+        self.assertEqual(self.paseo.request['authority']['action'],'read')
+        done=self.engine.advance(running)
+        self.assertEqual(done['data']['status'],'completed')
+        self.assertEqual(done['data']['final_delivery']['reply_to_message_id'],'om_synthetic')
+        self.assertEqual(len(self.replies),1)
+        self.assertIsNone(self.accept(chat_type='group',mentions=[{'id':'ou_bot'}]))
+        self.assertEqual(self.engine.advance(self.accept(message_id='om_private'))['data']['status'],'completed')
+        self.assertEqual(len(self.ds.calls),1)
+        self.assertEqual(sum(call[0]=='run' for call in self.paseo.calls),1)
+
+    def test_group_routing_and_provider_accept_only_trusted_values(self):
+        for k,v in [('group_routing',True),('group_routing','unknown'),
+                    ('gpt_mode','full-access'),('gpt_provider','codex-example --mode full-access')]:
+            changed=copy.deepcopy(self.conf);changed['inbound'][k]=v
+            with self.assertRaises(ValueError):inbound.validate(changed,self.store)
+
+    def test_all_groups_still_requires_real_owner_mention_and_quotes_same_chat(self):
+        self.conf['inbound'].update(group_scope='all',group_routing='direct',group_ack_policy='none',
+            paseo_project_id='prj_synthetic',group_names={'oc_new':'Example team'})
+        self.engine=self.new_engine()
+        incoming=dict(chat_type='group',chat_id='oc_new',mentions=[{'id':'ou_bot'}])
+        for i,changes in enumerate([{'sender_id':'ou_other'},{'sender_type':'bot'},{'mentions':[]},
+                                    {'mentions':[{'id':'ou_spoof','name':'Work Assistant'}]}]):
+            record=self.accept(message_id='om_ignored_'+str(i),**dict(incoming,**changes))
+            self.assertEqual(record['data']['status'],'ignored')
+        self.assertEqual(self.paseo.calls,[])
+        running=self.engine.advance(self.accept(**incoming))
+        self.assertEqual(running['data']['paseo_workspace_id'],'wks_synthetic')
+        self.assertEqual(self.paseo.workspace_id,'wks_synthetic')
+        ws=next(call for call in self.paseo.calls if call[0]=='workspace')
+        self.assertIn('Example team',ws[2])
+        self.assertNotIn('你好',ws[2])
+        done=self.engine.advance(running)
+        self.assertEqual(done['data']['final_delivery']['reply_to_message_id'],'om_synthetic')
+        self.assertEqual(self.replies[0][1],'oc_new')
+        self.assertEqual(len(self.replies),1)
+        self.assertIsNone(self.accept(**incoming))
+        self.paseo.matches=[]  # No existing agent for the new DM label.
+        self.assertEqual(self.deep(message_id='om_private')['data']['status'],'gpt_running')
+        self.assertIsNone(self.paseo.workspace_id)
+
+    def test_group_scope_and_reply_settings_are_trusted_only(self):
+        for name,bad in [('group_scope',True),('group_scope','any'),('paseo_project_id','--host'),
+                         ('group_names',{'oc_new':'../other'}),('group_names',{'bad':'group'})]:
+            c=copy.deepcopy(self.conf);c['inbound'][name]=bad
+            with self.assertRaises(ValueError):inbound.validate(c,self.store)
+
+    def test_group_history_is_local_verified_idempotent_and_never_reposts(self):
+        folder=self.root/'history';folder.mkdir(mode=0o700)
+        self.conf['inbound'].update(group_history_dir=str(folder))
+        self.engine=self.new_engine()
+        direct=self.engine.advance(self.accept(message_id='om_dm'))
+        self.assertEqual(list(folder.iterdir()),[])
+        group=self.engine.advance(self.accept(chat_type='group',mentions=[{'id':'ou_bot'}]))
+        self.assertEqual(len(list(folder.glob('*.txt'))),1)
+        path=next(folder.glob('*.txt'))
+        self.assertIn('你好！',path.read_text())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+        self.engine.export_reply(group)
+        self.assertEqual(len(list(folder.iterdir())),1)
+        self.reply_status='outcome_unknown'
+        self.engine.advance(self.accept(message_id='om_unknown',chat_type='group',mentions=[{'id':'ou_bot'}]))
+        self.assertEqual(len(list(folder.iterdir())),1)
+        self.assertEqual(len(self.replies),3)
+        path.write_text('preserve manual edit')
+        with self.assertRaises(ProtocolError):self.engine.export_reply(group)
+        self.assertEqual(path.read_text(),'preserve manual edit')
 
     def test_malformed_lines_bounded_and_no_raw_content_retained(self):
         for raw in (b'{',b'null',b'\xff',b'x'*(MAX_LINE+1),event(sender_id=1),event(create_time='NaN'),event(mentions=[{'id':{}}])):
@@ -566,6 +657,23 @@ class InboundTests(unittest.TestCase):
             changed=copy.deepcopy(self.conf);changed['inbound']['gpt_provider']=provider
             with self.assertRaises(ValueError):inbound.validate(changed,self.store)
 
+    def test_provider_aliases_are_explicit_and_bounded(self):
+        options = self.conf['inbound']
+        old = inbound.settings_hash(self.engine.settings)
+        for aliases in ('codex-example', None, [False], ['codex-'], ['codex-A'], ['codex-a/b'],
+                        ['codex-x\n'], ['codex-two-parts'], ['codex-' + 'x'*17], ['codex-%d' % i for i in range(9)]):
+            with self.subTest(aliases=aliases), patch.dict(options, gpt_provider_aliases=aliases):
+                with self.assertRaisesRegex(ValueError, 'gpt_provider_aliases'):
+                    self.new_engine()
+        options['gpt_provider_aliases'] = ['codex-example'] + ['codex-%016d' % i for i in range(7)]
+        self.assertNotEqual(old, inbound.settings_hash(self.new_engine().settings))
+        for provider in ('codex-example', 'codex-example/model_1.2-x', options['gpt_provider_aliases'][-1]):
+            with patch.dict(options, gpt_provider=provider):
+                self.assertEqual(self.new_engine().settings['gpt_provider'], provider)
+        for provider in ('codex-a', 'codex-example/', 'codex-example/a/b', 'codex-example --mode unsafe'):
+            with patch.dict(options, gpt_provider=provider), self.assertRaises(ValueError):
+                self.new_engine()
+
     def test_preflight_before_consumer_identity_and_bot(self):
         class Client:
             def app_id(self):return 'cli_other'
@@ -668,6 +776,29 @@ class PaseoProtocolTests(unittest.TestCase):
                        self.result([{'shortId':'abc','cwd':str(self.root)}]),self.result([{'id':'agent','cwd':'/synthetic/wrong'}])):
             self.responses=[output]
             with self.assertRaises(ValueError):self.paseo.lookup('key',self.root)
+
+    def test_project_workspace_uses_exact_directory_and_existing_workspace(self):
+        self.settings['paseo_project_id']='prj_fixture'
+        self.responses=[self.result({'workspaceId':'wks_fixture','cwd':str(self.root),'background':False}),
+                        self.result({'agentId':'agent_full','status':'created','cwd':str(self.root)})]
+        wid=self.paseo.create_workspace(self.root,'Example')
+        self.paseo.launch('inbound_key',self.root,self.root/'req',self.root/inbound.RESULT,workspace_id=wid)
+        create=self.calls[0][0];run=self.calls[1][0]
+        self.assertEqual(create[create.index('--project')+1],'prj_fixture')
+        self.assertEqual(run[run.index('--workspace')+1],wid)
+        self.assertNotIn('--new-workspace',run)
+        for row in [{'workspaceId':'wks_bad','cwd':'/other'},{'workspaceId':'--host','cwd':str(self.root)}]:
+            self.responses=[self.result(row)]
+            with self.assertRaises(ProtocolError):self.paseo.create_workspace(self.root,'Example')
+
+    def test_configured_default_permissions_are_passed_to_paseo(self):
+        self.settings.update(gpt_provider='codex-example',gpt_provider_aliases=['codex-example'],gpt_mode='auto')
+        self.responses=[self.result({'agentId':'agent_full','status':'created','cwd':str(self.root),'provider':'codex-example'})]
+        self.paseo.launch('inbound_key',self.root,self.root/'request.json',self.root/inbound.RESULT)
+        argv=self.calls[0][0]
+        self.assertEqual(argv[argv.index('--mode')+1],'auto')
+        self.assertEqual(argv[argv.index('--model')+1],'synthetic-model')
+        self.assertEqual(argv[argv.index('--provider')+1],'codex-example')
 
     def test_codex_b_model_combination_is_passed_as_official_provider_argument(self):
         self.paseo.settings['gpt_provider']='codex-b/synthetic-model'
@@ -780,15 +911,19 @@ class StreamTests(unittest.TestCase):
         self.assertFalse(proc.stdin.closed);self.assertIs(calls[0][1]['stdin'],subprocess.PIPE);self.assertNotIn('--quiet',calls[0][0]);consumer.close()
         self.assertTrue(proc.stdin.closed)
 
-    def test_fake_consumer_stdout_limit_stops_and_exit_is_not_restarted(self):
+    def test_oversized_lines_drained_next_event_processed(self):
         class Client:argv=['fixture'];environment={};settings={'cli_config_dir':'/tmp'}
         class Proc:
-            stdin=io.BytesIO();stdout=io.BytesIO(b'x'*(MAX_LINE+1));stderr=io.BytesIO();pid=123;returncode=0
-            def poll(self):return 0
+            stdin=io.BytesIO();stdout=io.BytesIO(b'x'*(MAX_LINE*2+1)+b'\nnext\n')
+            stderr=io.BytesIO(b'y'*(MAX_LINE+1)+b'\n'+READY.encode()+b'\n');pid=123;returncode=None
+            def poll(self):return self.returncode
         consumer=Consumer(Client(),lambda *a,**k:Proc());diag=[];lines=[];consumer.start(lines.append,diag.append)
         for thread in consumer.threads:thread.join()
-        self.assertEqual(lines,[]);self.assertEqual(consumer.failure,'stdout_limit');self.assertIn('stdout_limit',diag)
-        self.assertFalse(consumer.alive());consumer.close()
+        self.assertEqual(lines,[b'next\n']);self.assertIsNone(consumer.failure)
+        self.assertTrue(consumer.alive());self.assertTrue(consumer.ready.is_set())
+        for stream in ('stdout','stderr'):self.assertIn(stream+'_oversized_line_skipped',diag)
+        consumer.proc.returncode=0
+        consumer.close()
 
 
 if __name__=='__main__':unittest.main()

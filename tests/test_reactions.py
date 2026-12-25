@@ -357,6 +357,7 @@ class ReactionInboundTests(unittest.TestCase):
     deep=test_inbound.InboundTests.deep
 
     def test_group_reaction_precedes_ds_quick_final_once_and_model_cannot_select_target(self):
+        self.engine.image_client = object()  # No real CLI for the optional, unavailable parent.
         record=self.accept(chat_type='group',mentions=[{'id':'ou_bot'}],emoji_type='SMILE',reply_to='om_other')
         done=self.engine.advance(record);self.assertEqual(done['data']['status'],'completed')
         self.assertEqual(self.reaction_calls,[('inbound:'+record['id']+':ack-reaction','oc_fixture','om_synthetic','Get',0)])
