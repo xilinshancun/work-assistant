@@ -375,8 +375,11 @@ All send verification and unknown-outcome rules are inherited. An unknown ack is
 never reposted, but does not itself prevent deep processing. At most one unresolved
 deep task is admitted; other requests receive a busy final and remain needs_user.
 
-The listener saves the authorized request privately and creates a detached
-Git worktree at the trusted project's HEAD. It checks for an existing agent
+The listener creates a detached Git worktree at the trusted project's HEAD.
+For new tasks it stores the private request in `worktree_root/.requests/KEY.json`,
+outside the tracked checkout. Keep the worktree root outside `guest_read_root`
+and accessible to the host. The listener checks the request file's permissions
+and content hash again before launch. It checks for an existing agent
 with `ls --all --global --label wa_event=KEY --json`. When a group reply has a
 `paseo_project_id`, the listener creates a workspace in that project, verifies
 the checkout path and saves the workspace ID before calling `run --workspace`.
@@ -452,12 +455,16 @@ operator assertion and closes that event; it does not retry/create or accept
 the same message again. Any genuinely new action needs new explicit user input.
 Message unknowns are inspected/resolved via the existing `work_assistant.messages`
 commands using the recorded action ID; never replace a request ID to resend.
-An agent stopped for permissions/errors retains the sole deep-task slot. After
-the operator has dealt with that original agent through Paseo and it is normally
-idle, `inbound resolve KEY --finished --reason 'Operator checked original task'
---confirm` verifies that terminal state and releases only the local slot. It does
-not read/send its result, recreate it, resume it, or replace an earlier diagnostic
-final. A non-idle original agent cannot be cleared this way.
+A pending permission holds the owner's deep-task slot. Before rejecting another
+deep question, the listener checks the original agent ID and workspace. It
+releases the slot when Paseo confirms the original turn has ended with no
+pending permissions. A timeout, missing agent, unknown launch, or changed
+configuration keeps the slot occupied. One status check has a 10-second budget.
+
+After checking the task in Paseo, you can also run
+`inbound resolve KEY --finished --reason 'Operator checked original task' --confirm`.
+Both paths preserve the original final reply and its delivery status. They
+never collect a late answer, resume a task or send a second reply.
 
 All automated tests use synthetic events, fake model/CLI/transport fixtures and
 temporary local Git repositories/processes. Installed CLI help/source determines
