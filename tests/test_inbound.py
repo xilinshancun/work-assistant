@@ -671,6 +671,11 @@ class InboundTests(unittest.TestCase):
         for provider in ('codex-a', 'codex-example/', 'codex-example/a/b', 'codex-example --mode unsafe'):
             with patch.dict(options, gpt_provider=provider), self.assertRaises(ValueError):
                 self.new_engine()
+        with patch.dict(options, gpt_provider_aliases=['gemini-local'], gpt_provider='gemini-local', gpt_mode='auto'):
+            self.assertEqual(self.new_engine().settings['gpt_provider'], 'gemini-local')
+        with patch.dict(options, gpt_provider_aliases=['gemini-local'], gpt_provider='gemini-local', gpt_mode='auto-review'):
+            with self.assertRaisesRegex(ValueError, 'gpt_mode'):
+                self.new_engine()
 
     def test_preflight_before_consumer_identity_and_bot(self):
         class Client:

@@ -28,12 +28,14 @@ def prepare_paseo(value, base):
             raise ValueError('invalid inbound paseo_project_id')
     aliases=value.get('gpt_provider_aliases',[])
     if type(aliases) is not list or len(aliases)>8 or any(
-            type(alias) is not str or not re.fullmatch(r'codex-[a-z0-9]{1,16}',alias) for alias in aliases):
+            type(alias) is not str or not re.fullmatch(r'(?:codex|gemini)-[a-z0-9]{1,16}',alias) for alias in aliases):
         raise ValueError('invalid inbound.gpt_provider_aliases')
     provider=value.get('gpt_provider')
     match=re.fullmatch(r'([^/]+)(?:/[A-Za-z0-9_.-]+)?',provider) if type(provider) is str else None
     if not match or match[1] not in ('codex','codex-b',*aliases):
-        raise ValueError('inbound deep provider must be an explicitly configured Codex/GPT provider')
+        raise ValueError('inbound deep provider must be an explicitly configured Codex/GPT/Gemini provider')
+    if match[1].startswith('gemini-') and value.get('gpt_mode','auto-review')!='auto':
+        raise ValueError('gemini deep provider requires inbound.gpt_mode="auto"')
     if value.get('gpt_model') is not None and (type(value['gpt_model']) is not str or re.fullmatch(r'[A-Za-z0-9_.-]+',value['gpt_model']) is None):
         raise ValueError('invalid trusted inbound GPT model')
     argv=value.get('paseo_argv',[APP if Path(APP).is_file() else 'paseo'])
