@@ -383,7 +383,9 @@ class ScriptTests(DayCase):
         folder = self.folder()
         (self.root/'hang').write_text('create')
         config = self.root/'kill.json'
-        config.write_text(dumps(dict(conf=self.conf, root=str(self.store.root))))
+        # The child has no sandbox stand-in, and guests are irrelevant here.
+        conf = dict(self.conf, inbound=dict(self.conf['inbound'], guest_enabled=False))
+        config.write_text(dumps(dict(conf=conf, root=str(self.store.root))))
         code = ('import json,sys\n'
                 'from work_assistant import inbound,inbound_day\n'
                 'from work_assistant.store import Store\n'
