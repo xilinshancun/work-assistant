@@ -15,7 +15,10 @@ class NoHost:
     def cancel_with(self, event):
         pass
 
-    def start_task(self, day_ref, title, prompt_file, labels):
+    def start_task(self, day_ref, title, prompt_file, labels, model=None, thinking=None):
+        raise NotStarted('no deep-task host')
+
+    def send(self, task, text):
         raise NotStarted('no deep-task host')
 
     def lookup(self, key, cwd, quick=False):

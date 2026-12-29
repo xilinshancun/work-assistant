@@ -37,7 +37,7 @@ Set `inbound.gpt_provider` to an existing Paseo provider. By default,
 `inbound.gpt_provider_aliases` in your private configuration. For example,
 set the list to `["codex-example"]` before selecting `codex-example`.
 The list defaults to `[]` and accepts up to eight aliases. Each must start
-with `codex-` followed by 1–16 lowercase ASCII letters or digits.
+with `codex-` or `gemini-` followed by 1–16 lowercase ASCII letters or digits.
 
 Select a model with `gpt_model` or use `PROVIDER/MODEL`. Check that the
 provider supports the model, `high` thinking and the selected permission mode.
@@ -49,6 +49,55 @@ to answer without tools or pass the question to Paseo GPT. If DSH fails, the
 question goes to Paseo GPT. Set `group_routing` to `direct` to send every owner
 group mention straight to Paseo GPT, including greetings. Owner DMs without
 images still use DSH first. Image questions bypass DSH. Both paths share the same limit of one active Paseo task.
+
+### Fast answers with two deep models
+
+Set `group_routing` and `p2p_routing` to `triage` to let a fast Gemini model look
+at each owner message first. It needs these settings:
+
+```json
+{
+  "group_routing": "triage",
+  "p2p_routing": "triage",
+  "triage_argv": ["/absolute/path/to/agy"],
+  "triage_model": "gemini-4-hydrogen-low",
+  "triage_timeout_s": 20,
+  "gpt_model": "gemini-4-carbon-high",
+  "gpt_hard_model": "claude-opus-5-5-high"
+}
+```
+
+| Message | Result |
+| --- | --- |
+| Greeting, general knowledge, rewriting or translation | The fast model answers |
+| Project files, code, progress, current facts or an image | Deep task with `gpt_model` |
+| Root-cause analysis, architecture or another hard problem | Deep task with `gpt_hard_model` |
+| Names a model, such as `用 opus` or `use carbon` | Deep task with that model |
+
+A timeout, an invalid reply or low confidence starts a deep task with `gpt_model`.
+So does a quick answer to a message that mentions project state or current facts.
+Both models run under `gpt_provider`, with the same read-only task contract.
+
+Set `triage_lookup_words` to private project names that always need a lookup.
+Set `deep_read_roots` to the project directories a deep task should search first.
+The request asks a deep task to finish in about 2 minutes, with about 12 lookups
+for `gpt_model` or 30 for `gpt_hard_model`. Models can overrun this, so the
+listener also enforces time limits, counted from launch:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `deep_wrap_up_s` | 90 | Asks a `gpt_model` task to answer now with what it knows |
+| `deep_hard_wrap_up_s` | 240 | The same for a `gpt_hard_model` task |
+| `deep_stop_grace_s` | 120 | Stops the task this long after the wrap-up request |
+
+`gpt_thinking` (`low`, `medium` or `high`) sets the thinking level for `gpt_model`.
+It defaults to `high`. Hard tasks always use `high`.
+
+The fast CLI has tools that can read local files, and `--sandbox` does not block
+them. Triage denies its file, command, URL and MCP tools by rule. It also discards
+the run if the event stream shows any tool step. The message goes through stdin,
+so it does not appear in the process list. Triage runs in the message loop, so
+other messages can wait up to `triage_timeout_s` (5 to 30 seconds).
 
 The default `group_scope` of `test` limits group replies to `test_chat_id`.
 Choose `all` only if the owner wants replies visible in every group the bot joins.

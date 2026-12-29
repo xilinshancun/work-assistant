@@ -118,7 +118,7 @@ class Paseo:
             raise ProtocolError('Paseo workspace does not match the requested folder')
         return row['workspaceId']
 
-    def launch(self,key,cwd,request_path,result_path,workspace_id=None,images=(),title=None):
+    def launch(self,key,cwd,request_path,result_path,workspace_id=None,images=(),title=None,model=None,thinking=None):
         # Installed run accepts only a positional prompt, no prompt-file/stdin
         # loader. Pass a trusted file-reading instruction, never the user text.
         prompt=('Read the immutable authorized request JSON at '+str(request_path)+'. '
@@ -128,10 +128,11 @@ class Paseo:
         placement=['--workspace',workspace_id] if workspace_id else ['--new-workspace','local','--cwd',str(cwd)]
         if workspace_id:
             prompt+=' Show the answer in your final Paseo response without internal IDs or paths.'
-        args=['run','--no-wait','--json','--label','wa_event='+key,'--thinking','high',
+        args=['run','--no-wait','--json','--label','wa_event='+key,'--thinking',thinking or 'high',
               *placement,'--mode',self.settings.get('gpt_mode','auto-review'),
               '--provider',self.settings['gpt_provider']]
-        if self.settings.get('gpt_model'):args+=['--model',self.settings['gpt_model']]
+        model=model or self.settings.get('gpt_model')
+        if model:args+=['--model',model]
         if title:
             args+=['--title',title]
             prompt+=' Work only in '+str(result_path.parent)+'. Only if separately authorized to change code, create a git worktree under that folder first. This request is read-only.'
@@ -349,7 +350,7 @@ class PaseoHost:
                 self.store.record('inbound_day', ready, ident=key)
         return DayRef(wid, folder)
 
-    def start_task(self, day_ref, title, prompt_file, labels):
+    def start_task(self, day_ref, title, prompt_file, labels, model=None, thinking=None):
         key = labels.get('wa_event')
         if not isinstance(key, str) or not re.fullmatch(r'inbound_[a-f0-9]{32}', key):
             raise NotStarted('invalid task key')
@@ -369,7 +370,7 @@ class PaseoHost:
         cwd = str(day_ref.folder)
         try:
             bid = self.cli.launch(key, cwd, prompt_file, result, workspace_id=day_ref.id,
-                                  title=title, images=images)
+                                  title=title, images=images, **{k: v for k, v in (('model', model), ('thinking', thinking)) if v})
         except NotStarted:
             raise
         except Exception as exc:
@@ -387,6 +388,12 @@ class PaseoHost:
     def tool_logs(self, task, offset):
         # The CLI exposes a rolling tail. Never discard lines using a byte offset.
         return self.cli.tool_logs(task.id, task.cwd)
+
+    def send(self, task, text):
+        """Steer the running task. The text is a fixed instruction, never chat content."""
+        self.cli.snapshot(task.id, task.cwd)
+        self.cli._output(['send', agent_id(task.id), '--no-wait', text], task.cwd, mutating=True,
+                         timeout=QUERY_TIMEOUT_S)
 
     def stop(self, task):
         self.cli.snapshot(task.id, task.cwd)
