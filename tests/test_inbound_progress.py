@@ -280,6 +280,8 @@ class Presentation(unittest.TestCase):
                 (dict(content='@_user_1'), 'empty_text', '请在 @ 我的同一条消息里写上问题。')]):
             fields = dict(ext.GROUP, sender_id='ou_guest1', thread_id='omt_topic', message_id=mid(i),
                           create_time=str(int(time.time()*1000)-1000), **options)
+            if reason == 'empty_text':
+                fields.pop('thread_id')  # In a topic the conversation itself is the question.
             r = self.accept(**fields)
             self.assertEqual(r['data']['reason'],reason)
             self.assertIsNone(self.accept(**fields))

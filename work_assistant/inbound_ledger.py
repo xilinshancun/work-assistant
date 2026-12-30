@@ -124,7 +124,8 @@ class Ledger:
         expected = data.get(field + '_text_hash')
         if not expected:
             return ''
-        card = field == 'notice' or data.get('final_msg_type') == 'interactive'
+        kind = data.get('notice_msg_type', 'interactive') if field == 'notice' else data.get('final_msg_type')
+        card = kind == 'interactive'
         path = self.engine.store.root / 'inbound' / record['id'] / (field + ('.json' if card else '.txt'))
         if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_LINE:
             raise ProtocolError('invalid final artifact')
@@ -137,8 +138,10 @@ class Ledger:
                         if e['tag'] == 'div' and e['text']['tag'] == 'plain_text')
         if data.get('bot_body_range'):
             start, end = data['bot_body_range']
-            return text[start:end]
-        return text
+            text = text[start:end]
+        names = {p['id']: p['name'] for p in data.get('participants', [])}
+        return re.sub(r'<at user_id="(ou_[A-Za-z0-9_-]+)"></at>',
+                      lambda m: '@' + names[m[1]] if names.get(m[1]) else '', text).strip()
 
     def render(self, record, info):
         data = record['data']
@@ -164,6 +167,7 @@ class Ledger:
         try:
             question = self.engine._text(record) if data.get('source_artifact') else '（没有可显示的原文）'
             context = self.engine.context_block(record)
+            history = data.get('history', {})
             if answer is None:
                 raise ProtocolError('invalid final artifact')
             body.extend(['## 提问', question or '（图片）'])
@@ -171,6 +175,8 @@ class Ledger:
                 lines = context.splitlines()[1:-1]
                 quote = '\n'.join(lines).replace('reply_to ', '引用：').replace('root_id ', '话题原文：')
                 body.append('\n'.join('> ' + line for line in quote.splitlines()))
+            if history.get('count'):
+                body.append(f"> 已读取{'话题' if history['scope'] == 'topic' else '最近对话'}历史 {history['count']} 条")
             body.extend([heading, answer or '（暂无回复）'])
         except (KeyError, ValueError, OSError, StopIteration):
             body.append('原始文件缺失或校验失败，仅保留记录摘要。')

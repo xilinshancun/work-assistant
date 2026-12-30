@@ -88,7 +88,8 @@ class InboundTests(unittest.TestCase):
         self.conf['inbound']={'enabled':True,'expected_app_id':'cli_fixture','owner_open_id':'ou_owner','test_chat_id':'oc_fixture',
             'project_id':self.project['id'],'gpt_provider':'codex/synthetic','worktree_root':str(self.root/'isolated')}
         # Retain coverage for the opt-in legacy acknowledgement paths.
-        self.conf['inbound'].update(p2p_ack_policy='text',group_ack_policy='thread')
+        # Card answers stay supported. test_inbound_conversation.py covers the default text style and history.
+        self.conf['inbound'].update(p2p_ack_policy='text',group_ack_policy='thread',final_style='card',history=False)
         self.ds=DS();self.paseo=FakePaseo();self.worktrees=FakeWorktrees();self.replies=[]
         self.reply_status='completed'
         def sender(request,chat,path):
@@ -608,7 +609,7 @@ class InboundTests(unittest.TestCase):
 
     def test_one_inflight_busy_reply_and_no_second_agent(self):
         first=self.deep();second=self.accept(message_id='om_second');second=self.engine.advance(second)
-        self.assertEqual(second['data']['status'],'needs_user');self.assertIn('请稍后',self.replies[-1][2])
+        self.assertEqual(second['data']['status'],'escalating');self.assertTrue(second['data']['queued_at'])
         self.assertEqual(sum(c[0]=='run' for c in self.paseo.calls),1)
 
     def test_result_file_does_not_override_permission_error_or_running_state(self):

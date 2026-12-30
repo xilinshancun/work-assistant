@@ -50,6 +50,52 @@ question goes to Paseo GPT. Set `group_routing` to `direct` to send every owner
 group mention straight to Paseo GPT, including greetings. Owner DMs without
 images still use DSH first. Image questions bypass DSH. Both paths share the same limit of one active Paseo task.
 
+### Plain replies, conversation history and mentions
+
+By default (`final_style: "text"`) a thinking card shows progress, and the
+answer arrives as an ordinary text message in the same topic. Feishu cannot turn
+a card into a text message, so the listener sends the answer, checks it by
+reading it back, and only then recalls the card. A failed recall is retried
+three times. After that the card changes to “已回复”. If the send result is
+unknown or the send failed, the card stays and says so. `final_style: "card"`
+keeps the answer inside the card, as described below for
+`group_final_delivery`.
+
+Before any model runs, the listener reads the conversation once:
+
+| Where the message is | What is read |
+| --- | --- |
+| Topic | The newest 50 messages and the topic's first message |
+| Main group chat, asked by the owner | Up to 15 messages from the last 2 hours |
+| Main group chat, asked by anyone else | Only the quoted message |
+| Direct message | Up to 15 messages from the last 24 hours |
+
+The two newest text attachments in that range (`.md`, `.txt`, `.csv`, `.json`,
+`.yaml`, `.log`, at most 256 KiB each) are included. When the conversation is
+longer than the model's budget, the first message, the quoted message and the
+newest messages are kept, and the model is told that older ones are missing.
+When reading fails, it is told that too.
+
+The bot identity needs the `im:message.group_msg` permission to list group
+messages. Without it Feishu returns 230027. If the owner has logged in to
+`lark-cli` for the same app with `im:message.group_msg:get_as_user`, the
+listener then reads the same conversation with that login. This login is used
+for listing only. Set `history_owner_login` to `false` to forbid it, or
+`history` to `false` to turn reading off. `history_budget_s` (default 40) limits
+the time spent.
+
+The model sees participants as `P1`, `P2` and so on, never their IDs. It writes
+`@P2` for the person or bot who should act next, and the listener turns that
+into a real mention when it opens a line. Inside a sentence it becomes the
+person's name. Only participants of this conversation can be mentioned, at
+most five. Without a valid `@P` the reply mentions the asker. When the owner asks
+the assistant to handle a topic, the answer is written to the other party
+directly, and only what the owner must decide is addressed to the owner.
+
+Mentioning the bot with no text inside a topic, or as a reply, means “handle
+this conversation”. A second deep task waits for the first for up to 20 minutes
+instead of being refused.
+
 ### Fast answers with two deep models
 
 Set `group_routing` and `p2p_routing` to `triage` to let a fast Gemini model look
@@ -805,7 +851,7 @@ If the initial group POST is known never to have started, the listener tries
 a reaction. An unverified initial card or progress update stops further
 updates and leaves the answer as a separate quoted reply.
 
-With `group_final_delivery` set to `patch` (the default), the answer replaces
+With `final_style` set to `card` and `group_final_delivery` set to `patch` (the default), the answer replaces
 the verified progress card in place using `messages.update_card`. This
 produces no new receive event. If the journal proves the PATCH never started,
 the listener retries the same request ID and frozen card after 2, 5 and 10

@@ -262,13 +262,19 @@ class LarkCLI(Feishu):
         return self._api(method, path, body)
 
     def download_image(self, message_id, key, output):
+        return self._download(message_id, key, output, "image")
+
+    def download_file(self, message_id, key, output):
+        return self._download(message_id, key, output, "file")
+
+    def _download(self, message_id, key, output, kind):
         """The CLI writes binary data and returns a bare file receipt."""
         if not re.fullmatch(r"om_[A-Za-z0-9_-]{1,200}", message_id) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", key):
             raise ValidationError("invalid image source")
         self.authenticate()
         output = Path(output)
         path = "/open-apis/im/v1/messages/" + message_id + "/resources/" + key
-        result = self._run(["api", "GET", path, "--params", dumps({"type": "image"}),
+        result = self._run(["api", "GET", path, "--params", dumps({"type": kind}),
                             "--as", "bot", "-o", output.name], cwd=str(output.parent))
         if result.returncode:
             self._reject(result)

@@ -118,7 +118,7 @@ def _collect(client, event, folder, settings, deadline):
             errors.append('image_unavailable_' + str(number))
     return images, errors, has_images
 
-def context_text(source):
+def context_text(source, limit=2000):
     """Flatten source text without following any link or image reference."""
     content = source['body']['content']
     body = strict_json(content)
@@ -163,7 +163,7 @@ def context_text(source):
         raise ValueError('unsupported context')
     if not isinstance(text, str) or not text.strip():
         raise ValueError('empty context')
-    return text.strip()[:2000]
+    return text.strip()[:limit]
 
 
 def context(client, event, message_id, deadline):

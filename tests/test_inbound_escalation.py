@@ -25,7 +25,7 @@ class Blocks(unittest.TestCase):
     def test_prompt(self):
         for settings, label in [({},'负责人'),({'guest_owner_label':'Alex'},'Alex')]:
             prompt = guest.system_prompt(settings)
-            for part in ('不得代','同意','接受','承诺','答应','全部作为实现要求','照你说的做','列为待确认事项',guest.join_label(label,'确认'),'不要提及或 @ 任何人','不要说已转达或已通知谁','待确认区块之后不要再写任何内容','不承诺回复时间','5 项','60 字','\n<<待确认>>\n','\n<</待确认>>'):
+            for part in ('不得代','同意','接受','承诺','答应','全部作为实现要求','照你说的做','列为待确认事项',guest.join_label(label,'确认'),'编号只能来自参与者列表','不要说已转达或已通知谁','待确认区块之后不要再写任何内容','不承诺回复时间','5 项','60 字','\n<<待确认>>\n','\n<</待确认>>'):
                 self.assertIn(part,prompt)
 
     def test_only_final_block_and_item_bounds(self):
@@ -205,6 +205,21 @@ class Forwarding(unittest.TestCase):
                 self.new_engine()
         self.options['owner_open_id']='ou_other'
         self.assertNotEqual(old,inbound.settings_hash(self.new_engine().settings))
+
+    def test_card_title_setting_names_the_bot(self):
+        # A dedicated bot signs its cards with its own name; the default stays the assistant's.
+        old = inbound.settings_hash(self.engine.settings)
+        self.options['card_title'] = ' 示例平台负责人 '
+        self.engine = self.new_engine()
+        self.assertEqual(self.engine.settings['card_title'], '示例平台负责人')
+        self.assertEqual(old, inbound.settings_hash(self.engine.settings))
+        done = self.engine.final(self.question(), '普通答复')
+        self.assertEqual(self.replies[-1][2], inbound.Engine.card('示例平台负责人', '', '普通答复', mention='ou_guest1'))
+        owner = self.engine.final(self.question(1, sender_id='ou_owner'), ANSWER)
+        self.assertEqual(json.loads(self.replies[-1][2])['header']['title']['content'], '示例平台负责人')
+        for bad in (None, 7, '', '   ', 'x' * 49, 'a\nb', '<t', 't>'):
+            with self.subTest(bad=bad), patch.dict(self.options, {'card_title': bad}), self.assertRaises(ValueError):
+                self.new_engine()
 
     def test_guest_success_topic_patch_and_private_card(self):
         self.fake_runner()

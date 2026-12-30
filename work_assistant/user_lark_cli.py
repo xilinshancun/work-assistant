@@ -45,6 +45,11 @@ class UserLarkCLI(LarkCLI):
                 or not ((method == "POST" and parsed.path == "/im/v1/messages")
                         or (method == "GET" and re.fullmatch(r"/im/v1/messages/[A-Za-z0-9_-]{1,200}", parsed.path)))):
             raise APIError("user transport supports message send and known-message readback only")
+        return self._call(path, method, body)
+
+    def _call(self, path, method="GET", body=None):
+        """Run one request that the caller has already allowed."""
+        parsed = urlsplit(path)
         args = ["api", method, "/open-apis" + parsed.path, "--as", "user", "--format", "json"]
         if parsed.query:
             pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)

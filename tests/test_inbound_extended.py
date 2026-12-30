@@ -129,6 +129,50 @@ class InboundExtended(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.new_engine()
 
+    def test_p2p_guest_policy(self):
+        # Private chats from non-owners are accepted as guests only when both guest switches are on.
+        p2p = lambda sender, kind: base.event(chat_type='p2p', sender_id=sender, sender_type=kind)
+        for guest_enabled, p2p_enabled, expected in [(True, True, None), (True, False, 'unauthorized_sender'),
+                                                      (False, True, 'unauthorized_sender'), (False, False, 'unauthorized_sender')]:
+            with self.subTest(guest_enabled=guest_enabled, p2p_enabled=p2p_enabled), \
+                    patch.dict(self.options, dict(guest_enabled=guest_enabled, guest_p2p_enabled=p2p_enabled)):
+                settings = self.new_engine().settings
+                self.assertEqual(settings['guest_p2p_enabled'], p2p_enabled)
+                for sender, kind, role in [('ou_other', 'user', 'guest_user'), ('ou_other', 'bot', 'guest_bot')]:
+                    e, _, reason = inbound.parse_event(p2p(sender, kind), settings, 'ou_bot')
+                    self.assertEqual(reason, expected, (sender, kind))
+                    if expected is None:
+                        self.assertEqual(e['sender_class'], role)
+                e, _, reason = inbound.parse_event(p2p('ou_owner', 'user'), settings, 'ou_bot')
+                self.assertIsNone(reason)
+                self.assertEqual(e['sender_class'], 'owner')
+        self.assertFalse(self.engine.settings['guest_p2p_enabled'])
+        self.assertNotEqual(inbound.settings_hash(self.engine.settings),
+                            inbound.settings_hash(dict(self.engine.settings, guest_p2p_enabled=True)))
+        for bad in (1, 'true', None):
+            with self.subTest(bad=bad), patch.dict(self.options, {'guest_p2p_enabled': bad}), self.assertRaises(ValueError):
+                self.new_engine()
+
+    def test_guest_role_label_overrides_role_sentence(self):
+        cases = [
+            (dict(guest_role_label=' 示例平台负责人（示例机器人） ', guest_owner_label='示例甲'),
+             '你是示例平台负责人（示例机器人），正在飞书里回复群成员或私聊的同事。用 project 工具查阅资料后作答。'),
+            (dict(guest_role_label='Bot', guest_project_label='Atlas'),
+             '你是 Bot，正在飞书里回复群成员或私聊的同事。用 project 工具查阅 Atlas 的资料后作答。'),
+            (dict(guest_role_label='', guest_owner_label='Alex'), '你是 Alex 的工作助理，正在飞书群里回复非本人的群成员。'),
+        ]
+        for settings, start in cases:
+            with self.subTest(settings=settings):
+                guest.validate(settings)
+                prompt = guest.system_prompt(settings)
+                self.assertTrue(prompt.startswith(start), prompt[:120])
+                self.assertIn('不要署名或落款', prompt)
+        for bad in (None, 1, 'x' * 49, 'a\nb', '<r', 'r>'):
+            with self.subTest(bad=bad), patch.dict(self.options, {'guest_role_label': bad}), self.assertRaises(ValueError):
+                self.new_engine()
+        with patch.dict(self.options, {'guest_role_label': 'x' * 48}):
+            self.assertEqual(self.new_engine().settings['guest_role_label'], 'x' * 48)
+
     def test_guest_requires_sandbox_exec_only_when_enabled(self):
         with patch.object(guest, 'SANDBOX_EXEC', self.root / 'missing-sandbox-exec'):
             with self.assertRaisesRegex(ValueError, 'macOS.*sandbox-exec'):
@@ -830,3 +874,4 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(rows[4]['result'], {})
         self.assertEqual(rows[5]['error']['code'], -32601)
         self.assertNotIn(str(self.root), proc.stdout)
+

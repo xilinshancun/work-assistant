@@ -734,6 +734,36 @@ def inspect(store, settings, action_id, transport=http, base=BASE, process=None)
         return _receipt(_readback(store, record, client))
 
 
+def recall(store, settings, action_id, transport=http, base=BASE, process=None):
+    """Withdraw one message this app sent. Repeating a recall is harmless, so a caller may retry."""
+    _settings(settings)
+    _id(action_id, "action ID")
+    record = _find(store, action_id)
+    if record is None or not record["data"].get("message_id") or not record["data"].get("chat_id"):
+        raise MessageError("recall requires a known sent message")
+    data = record["data"]
+    if data.get("identity", "bot") != "bot":
+        raise MessageError("recall supports app messages only")
+    path = "/im/v1/messages/" + quote(data["message_id"], safe="")
+    with store.inspection_lock(["message:" + digest(data["request_id"])] + _remote_resources(data)):
+        client = _client(settings, "bot", transport, base, process)
+        if client.app_id() != data["expected_sender_app_id"]:
+            raise MessageError("recall requires the original application identity")
+        status, error = "completed", None
+        try:
+            client.request("DELETE", path)
+        except (APIError, AmbiguousError) as exc:
+            status, error = "outcome_unknown", type(exc).__name__
+            try:
+                items = client.request("GET", path)["items"]
+                status = "completed" if items and items[0].get("deleted") is True else "failed"
+            except (APIError, AmbiguousError, KeyError, TypeError, AttributeError):
+                pass
+        receipt = {"action_id": action_id, "message_id": data["message_id"], "status": status, "error": error}
+        store.record("message_recall", dict(receipt, at=now()))
+        return receipt
+
+
 def resolve_update(store, settings, action_id, reason, confirm=False, transport=http, base=BASE, process=None):
     """Explicit local not-applied resolution; GET only, never PATCH or POST."""
     _settings(settings)
